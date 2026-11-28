@@ -297,6 +297,36 @@ android {
         releaseConfig.keyPassword = keyPasswordVal
     }
 
+    // A sideloaded build is signed with a real certificate and carries every signature scheme:
+    // v1 (JAR), because installers and OEM package parsers still ask for it, and v2 and v3 for
+    // Android 7 and newer. Set WATCH_KEYSTORE_PATH, WATCH_KEYSTORE_PASSWORD, WATCH_KEY_ALIAS and
+    // WATCH_KEY_PASSWORD to sign the debug build with that key; without them the debug key is used,
+    // still with all three schemes.
+    val watchKeystorePath = System.getenv("WATCH_KEYSTORE_PATH") ?: ""
+    val watchStorePassword = System.getenv("WATCH_KEYSTORE_PASSWORD") ?: ""
+    val watchKeyAlias = System.getenv("WATCH_KEY_ALIAS") ?: ""
+    val watchKeyPassword = System.getenv("WATCH_KEY_PASSWORD") ?: ""
+
+    val hasWatchSigning =
+        watchKeystorePath.isNotBlank() &&
+            watchStorePassword.isNotBlank() &&
+            watchKeyAlias.isNotBlank() &&
+            watchKeyPassword.isNotBlank()
+
+    if (hasWatchSigning) {
+        signingConfigs {
+            create("sideload")
+        }
+        val sideloadConfig = signingConfigs["sideload"]
+        sideloadConfig.storeFile = File(watchKeystorePath)
+        sideloadConfig.storePassword = watchStorePassword
+        sideloadConfig.keyAlias = watchKeyAlias
+        sideloadConfig.keyPassword = watchKeyPassword
+        sideloadConfig.enableV1Signing = true
+        sideloadConfig.enableV2Signing = true
+        sideloadConfig.enableV3Signing = true
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -327,7 +357,16 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             manifestPlaceholders["appLabel"] = "Metrolist KMP Debug"
+            signingConfig = if (hasWatchSigning) signingConfigs["sideload"] else signingConfigs.getByName("debug")
         }
+    }
+
+    // The debug key signs v2 only once minSdk is 24; v1 and v3 go on top so the APK sideloads
+    // everywhere.
+    with(signingConfigs.getByName("debug")) {
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = true
     }
 
     compileOptions {

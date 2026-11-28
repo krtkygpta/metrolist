@@ -38,8 +38,11 @@ No account, sign-in, cookie, token, track URL or file path ever crosses the Blue
 
 1. **On the phone** — download the APK from the [latest release](https://github.com/krtkygpta/metrolist/releases/latest)
    and install it. The build is `com.metrolist.music.debug`, so it installs next to a release Metrolist instead of
-   replacing it. It is debug-signed: enable "install unknown apps" for your browser or file manager, and expect Play
-   Protect to ask once. Sign in to YouTube Music inside the app.
+   replacing it. It is signed with the project's own certificate (CN=Metrolist Watch, RSA 4096, valid to 2054) and
+   carries all three signature schemes — v1 (JAR), v2 and v3 — so installers that insist on a JAR signature take it
+   too. Enable "install unknown apps" for your browser or file manager, and expect Play Protect to ask once. Builds
+   before 0.13.1 used the builder's debug key, so uninstall one of those first: Android refuses an update signed by a
+   different certificate. Then sign in to YouTube Music inside the app.
 2. **On the phone** — open **Settings → Watch**, turn the watch link on, and use **Install Metrolist on watch** to
    push the watch app through the same Bluetooth link.
 3. **On the watch** — open Metrolist from the Apps row. The player is also available as a page (long press its row →
@@ -85,15 +88,27 @@ Then install `target/metrolist.wp2app` with the App Loader.
 
 ## Build the Android app
 
-Metrolist is Kotlin Multiplatform and the BLE link is Android-only, so the app needs upstream's toolchain: JDK 21,
-Android SDK platform `android-37.1`, NDK `30.0.16248370`, CMake `4.1.2`, and the `metroproto` and `libopus` sources
-(this repository has them in place, without their `.git`):
+Metrolist is Kotlin Multiplatform and the BLE link is Android-only, so the app needs upstream's toolchain: JDK
+25.0.5.1 or newer (the root `build.gradle.kts` refuses anything older, for CVE-2026-114938), Android SDK platform
+`android-37.1`, NDK `30.0.16248370`, CMake `4.1.2`, and the `metroproto` and `libopus` sources (this repository has
+them in place, without their `.git`):
 
 ```bash
 cd android
 ./gradlew :androidApp:assembleDebug              # androidApp/build/outputs/apk/debug/androidApp-debug.apk
 ./gradlew :androidApp:testDebugUnitTest --tests 'com.metrolist.android.watch.*'
 ```
+
+Those builds are signed with the debug key. To sign one with the project's own certificate instead, point the build at
+a keystore — the releases use the same variables, and the keystore itself never goes in the repository:
+
+```bash
+export WATCH_KEYSTORE_PATH=/path/to/metrolist-watch.jks WATCH_KEYSTORE_PASSWORD=secret \
+       WATCH_KEY_ALIAS=metrolist-watch WATCH_KEY_PASSWORD=secret
+./gradlew :androidApp:assembleDebug
+```
+
+Either way the APK carries a v1 (JAR), v2 and v3 signature.
 
 ## Before calling it shipped
 
