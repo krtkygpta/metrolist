@@ -44,7 +44,9 @@ No account, sign-in, cookie, token, track URL or file path ever crosses the Blue
    before 0.13.1 used the builder's debug key, so uninstall one of those first: Android refuses an update signed by a
    different certificate. Then sign in to YouTube Music inside the app.
 2. **On the phone** — open **Settings → Watch**, turn the watch link on, and use **Install Metrolist on watch** to
-   push the watch app through the same Bluetooth link.
+   push the watch app through the same Bluetooth link. The same page has **Install App Loader (2026-11-27)**,
+   which uploads the App Loader this app needs into slot L — the one FMC lists under Experimental — and asks
+   first, explaining the risk.
 3. **On the watch** — open Metrolist from the Apps row. The player is also available as a page (long press its row →
    Add page).
 

@@ -5679,4 +5679,12 @@
     <string name="watch_link_install">Install Metrolist on watch</string>
     <string name="watch_link_install_desc">Installs the bundled watch app over the existing link</string>
     <string name="watch_link_install_off">Turn on Connect to watch first</string>
+    <string name="watch_link_loader">Install App Loader (2026-11-27)</string>
+    <string name="watch_link_loader_desc">Replaces the loader in slot L with the 2026-11-27 build this app needs</string>
+    <string name="watch_link_loader_prompt_title">Install the App Loader?</string>
+    <string name="watch_link_loader_prompt">The App Loader is the watch's own program that runs apps. This uploads the 2026-11-27 loader into slot L, replacing the one there — the build this app is made for.
+
+The stub checks the image before it writes it, so a refused or interrupted upload leaves the old loader in place. Do not close this app or move the watch far from the phone during the upload, keep it awake and charged, and only do this on a CMF Watch Pro 2 with the FMC patched firmware. If the watch cannot open apps afterwards, reinstall the loader, or flash the firmware again from FMC.</string>
+    <string name="watch_link_loader_prompt_ok">Install loader</string>
+    <string name="watch_link_loader_prompt_cancel">Cancel</string>
 </resources>

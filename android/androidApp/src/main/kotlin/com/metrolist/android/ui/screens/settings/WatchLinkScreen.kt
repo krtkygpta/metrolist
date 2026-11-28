@@ -17,9 +17,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import com.metrolist.shared.ui.components.AlertDialog
+import com.metrolist.android.watch.WatchInstallTarget
 import com.metrolist.android.watch.WatchLinkPhase
 import com.metrolist.android.watch.WatchLinkService
 import com.metrolist.android.watch.WatchLinkState
@@ -33,6 +37,12 @@ import com.metrolist.shared.generated.resources.watch_link_firmware_note
 import com.metrolist.shared.generated.resources.watch_link_install
 import com.metrolist.shared.generated.resources.watch_link_install_desc
 import com.metrolist.shared.generated.resources.watch_link_install_off
+import com.metrolist.shared.generated.resources.watch_link_loader
+import com.metrolist.shared.generated.resources.watch_link_loader_desc
+import com.metrolist.shared.generated.resources.watch_link_loader_prompt
+import com.metrolist.shared.generated.resources.watch_link_loader_prompt_cancel
+import com.metrolist.shared.generated.resources.watch_link_loader_prompt_ok
+import com.metrolist.shared.generated.resources.watch_link_loader_prompt_title
 import com.metrolist.shared.generated.resources.watch_link_no_permission
 import com.metrolist.shared.generated.resources.watch_link_off
 import com.metrolist.shared.generated.resources.watch_link_pair_hint
@@ -51,6 +61,7 @@ fun WatchLinkScreen(onNavigateBack: () -> Unit) {
     val context = LocalContext.current
     val status by WatchLinkState.status.collectAsState()
     var enabled by remember { mutableStateOf(WatchSettings.enabled(context)) }
+    var confirmLoader by remember { mutableStateOf(false) }
 
     LaunchedEffect(status.phase) {
         if (status.phase == WatchLinkPhase.OFF) enabled = WatchSettings.enabled(context)
@@ -84,17 +95,38 @@ fun WatchLinkScreen(onNavigateBack: () -> Unit) {
         enabled = false
     }
 
-    val installDescription =
+    val offText = stringResource(Res.string.watch_link_install_off)
+    val appMessage = status.installMessage?.takeIf { status.installTarget == WatchInstallTarget.APP }
+    val loaderMessage = status.installMessage?.takeIf { status.installTarget == WatchInstallTarget.LOADER }
+    fun line(message: String?, fallback: String): String =
         when {
-            !enabled -> stringResource(Res.string.watch_link_install_off)
-            status.installMessage != null ->
-                status.installPercent?.let { "${status.installMessage} · $it%" } ?: status.installMessage
-            else -> stringResource(Res.string.watch_link_install_desc)
+            !enabled -> offText
+            message != null -> status.installPercent?.takeIf { status.installRunning }?.let { "$message · $it%" } ?: message
+            else -> fallback
         }
-    val installing =
-        status.installMessage?.let { message ->
-            !message.startsWith("Installed") && !message.startsWith("Install failed")
-        } == true
+    val installDescription = line(appMessage, stringResource(Res.string.watch_link_install_desc))
+    val loaderDescription = line(loaderMessage, stringResource(Res.string.watch_link_loader_desc))
+
+    if (confirmLoader) {
+        AlertDialog(
+            onDismissRequest = { confirmLoader = false },
+            title = { Text(stringResource(Res.string.watch_link_loader_prompt_title)) },
+            text = { Text(stringResource(Res.string.watch_link_loader_prompt)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmLoader = false
+                        WatchLinkService.installLoader(context)
+                    },
+                ) { Text(stringResource(Res.string.watch_link_loader_prompt_ok)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLoader = false }) {
+                    Text(stringResource(Res.string.watch_link_loader_prompt_cancel))
+                }
+            },
+        )
+    }
 
     SettingsSubScreen(
         title = stringResource(Res.string.watch_link_title),
@@ -118,8 +150,14 @@ fun WatchLinkScreen(onNavigateBack: () -> Unit) {
                     SettingsSubScreenItem(
                         title = stringResource(Res.string.watch_link_install),
                         description = installDescription,
-                        enabled = enabled && !installing,
+                        enabled = enabled && !status.installRunning,
                         onClick = { WatchLinkService.install(context) },
+                    ),
+                    SettingsSubScreenItem(
+                        title = stringResource(Res.string.watch_link_loader),
+                        description = loaderDescription,
+                        enabled = enabled && !status.installRunning,
+                        onClick = { confirmLoader = true },
                     ),
                     SettingsSubScreenItem(
                         title = stringResource(Res.string.watch_link_pair_hint),

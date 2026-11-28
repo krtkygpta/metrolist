@@ -11,6 +11,9 @@ import java.util.zip.CRC32
 internal object WatchInstall {
     const val SLOTS = 8
     const val STUB_SLOT = 0xFE
+    /** Slot L: the loader's own slot, which no app package can take. */
+    const val LOADER_SLOT = 0xFF
+
     const val INFO = 0x90A0
     const val BEGIN = 0x90A1
     const val DATA = 0x90A2
@@ -118,6 +121,16 @@ internal object WatchInstall {
     }
 
     fun chunkCount(size: Int): Int = (size + MAX_DATA - 1) / MAX_DATA
+
+    /** A loader's version is its build date, `20261127`, shown as `2026-11-27`. */
+    fun loaderDate(version: Int): String {
+        val text = version.toString()
+        return if (text.length == 8) {
+            "${text.substring(0, 4)}-${text.substring(4, 6)}-${text.substring(6, 8)}"
+        } else {
+            text
+        }
+    }
 
     /** StubVersion reply for STUB_SLOT: status + u32 release + highest accepted abi_minor. */
     fun stubAbiMinor(reply: ByteArray): Int? =

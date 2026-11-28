@@ -42,6 +42,15 @@ internal object WatchSettings {
     }
 }
 
+/** Which of the two bundled packages an install is uploading. */
+internal enum class WatchInstallTarget {
+    /** The Metrolist watch app, into its own slot or the first free one. */
+    APP,
+
+    /** The App Loader the app needs, into slot L. */
+    LOADER,
+}
+
 internal enum class WatchLinkPhase {
     OFF,
     CONNECTING,
@@ -60,6 +69,10 @@ internal data class WatchLinkStatus(
     /** The bundled watch app's install progress, shown only on Settings → Watch. */
     val installMessage: String? = null,
     val installPercent: Int? = null,
+    /** Which package the install message belongs to; Settings → Watch draws it under that row. */
+    val installTarget: WatchInstallTarget = WatchInstallTarget.APP,
+    /** True from BEGIN to the final INFO, so neither installer can start twice. */
+    val installRunning: Boolean = false,
 )
 
 /** The link state the Settings screen and the service share. */

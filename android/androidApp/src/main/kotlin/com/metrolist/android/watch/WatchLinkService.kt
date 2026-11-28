@@ -72,7 +72,7 @@ class WatchLinkService : Service() {
     private var connectJob: Job? = null
     private var installJob: Job? = null
     private var searchJob: Job? = null
-    private var installRequested = false
+    private var installRequest: WatchInstallTarget? = null
 
     @Volatile
     private var channel: WatchChannel? = null
@@ -129,7 +129,8 @@ class WatchLinkService : Service() {
             }
 
             ACTION_RECONNECT -> reconnect()
-            ACTION_INSTALL -> requestInstall()
+            ACTION_INSTALL -> requestInstall(WatchInstallTarget.APP)
+            ACTION_INSTALL_LOADER -> requestInstall(WatchInstallTarget.LOADER)
             else -> start()
         }
         return START_STICKY
@@ -150,7 +151,7 @@ class WatchLinkService : Service() {
         connectJob = null
         installJob?.cancel()
         installJob = null
-        installRequested = false
+        installRequest = null
         channel?.let { runCatching { it.close() } }
         channel = null
         start()
@@ -163,7 +164,7 @@ class WatchLinkService : Service() {
         installJob = null
         searchJob?.cancel()
         searchJob = null
-        installRequested = false
+        installRequest = null
         channel?.let { runCatching { it.close() } }
         channel = null
         book.clear()
@@ -210,9 +211,9 @@ class WatchLinkService : Service() {
                     launch { publishState(link) }
                     launch { ticker(link) }
                     launch { pollEvents(link) }
-                    if (installRequested) {
-                        installRequested = false
-                        installJob = launch { runInstall(link) }
+                    installRequest?.let { target ->
+                        installRequest = null
+                        installJob = launch { runInstall(link, target) }
                     }
                     for (frame in link.events) {
                         handle(link, frame)
@@ -226,7 +227,7 @@ class WatchLinkService : Service() {
             } finally {
                 installJob?.cancel()
                 installJob = null
-                installRequested = false
+                installRequest = null
                 channel = null
                 runCatching { link?.close() }
             }
@@ -250,16 +251,16 @@ class WatchLinkService : Service() {
         )
     }
 
-    private fun requestInstall() {
+    private fun requestInstall(target: WatchInstallTarget) {
         if (installJob?.isActive == true) {
             Log.i(TAG, "install already running")
             return
         }
         val current = channel
         if (current != null && current.connected) {
-            installJob = scope.launch { runInstall(current) }
+            installJob = scope.launch { runInstall(current, target) }
         } else {
-            installRequested = true
+            installRequest = target
             start()
         }
     }
@@ -543,34 +544,99 @@ class WatchLinkService : Service() {
             }
     }
 
-    // ---- bundled watch package ----
+    // ---- bundled packages ----
+
+    /** The two packages this APK carries: the watch app, and the App Loader the app needs. */
+    private class Bundled(
+        val target: WatchInstallTarget,
+        val asset: String,
+        val label: String,
+        val kind: Int,
+    )
+
+    private fun bundled(target: WatchInstallTarget): Bundled =
+        when (target) {
+            WatchInstallTarget.APP -> Bundled(target, PACKAGE_ASSET, "Metrolist", WatchInstall.KIND_APP)
+            WatchInstallTarget.LOADER -> Bundled(target, LOADER_ASSET, "App Loader", WatchInstall.KIND_LOADER)
+        }
 
     private fun setInstallState(
+        target: WatchInstallTarget,
         message: String,
         percent: Int? = null,
+        running: Boolean = true,
     ) {
         WatchLinkState.update {
             it.copy(
+                installTarget = target,
                 installMessage = message,
                 installPercent = percent,
+                installRunning = running,
             )
         }
     }
 
-    /** Uploads the `.wp2app` bundled in this APK with the same INFO/BEGIN/DATA/END flow as wp2apps install. */
-    private suspend fun runInstall(link: WatchChannel) {
-        setInstallState("Preparing Metrolist package")
+    /** `App Loader 2026-11-27` for a loader, `Metrolist 0.13.0` for the app. */
+    private fun packageTitle(
+        packaged: Bundled,
+        header: WatchInstall.Header,
+    ): String =
+        if (packaged.kind == WatchInstall.KIND_LOADER) {
+            "${packaged.label} ${WatchInstall.loaderDate(header.version)}"
+        } else {
+            "${packaged.label} ${WatchInstall.versionText(header.version)}"
+        }
+
+    /** The apps the watch reports in slots 0..7, by package name, so an upgrade stays in its slot. */
+    private suspend fun appSlots(link: WatchChannel): Map<Int, String> {
+        val used = HashMap<Int, String>()
+        for (slot in 0 until WatchInstall.SLOTS) {
+            val reply = link.call(FirmwareChannel.INFO, byteArrayOf(slot.toByte())) ?: continue
+            if (reply.size > 1 && reply[0].toInt() == 0) {
+                used[slot] =
+                    try {
+                        WatchInstall.parseHeader(reply.copyOfRange(1, minOf(reply.size, 1 + WatchInstall.HEADER_SIZE))).name
+                    } catch (_: Exception) {
+                        "unknown"
+                    }
+            }
+        }
+        return used
+    }
+
+    /** The loader in slot L, if the watch has one: its version is a build date. */
+    private suspend fun installedLoaderVersion(link: WatchChannel): Int? {
+        val reply = link.call(FirmwareChannel.INFO, byteArrayOf(WatchInstall.LOADER_SLOT.toByte())) ?: return null
+        if (reply.size <= 1 || reply[0].toInt() != 0) return null
+        return runCatching {
+            WatchInstall.parseHeader(reply.copyOfRange(1, minOf(reply.size, 1 + WatchInstall.HEADER_SIZE))).version
+        }.getOrNull()
+    }
+
+    /**
+     * Uploads one of the packages bundled in this APK with the same INFO/BEGIN/DATA/END flow as `wp2apps install`.
+     *
+     * The app goes to its own slot or the first free one; the loader only ever goes to slot L (`0xFF`), which no app
+     * package can take. The stub validates the image before it commits, so a truncated upload is refused rather than
+     * written; the loader is never downgraded, because a watch on a newer loader keeps it.
+     */
+    private suspend fun runInstall(
+        link: WatchChannel,
+        target: WatchInstallTarget,
+    ) {
+        val packaged = bundled(target)
+        setInstallState(target, "Preparing ${packaged.label} package")
         try {
-            val data = assets.open(PACKAGE_ASSET).use { it.readBytes() }
+            val data = assets.open(packaged.asset).use { it.readBytes() }
             val header = WatchInstall.parsePackage(data)
-            if (header.kind != WatchInstall.KIND_APP) {
-                throw IllegalStateException("this bundled file is a firmware/loader package, not an app")
+            if (header.kind != packaged.kind) {
+                throw IllegalStateException("${packaged.asset} is not the package this button installs")
             }
             if (link.mtuBytes() < 160) {
                 throw IllegalStateException("the watch kept a ${link.mtuBytes()}-byte MTU; retry after it settles")
             }
 
-            setInstallState("Checking watch firmware")
+            setInstallState(target, "Checking watch firmware")
             val stub = link.call(FirmwareChannel.INFO, byteArrayOf(WatchInstall.STUB_SLOT.toByte()))
             if (stub != null && stub.isNotEmpty() && stub[0].toInt() != 0 && stub[0].toInt() != 1) {
                 throw IllegalStateException(
@@ -585,22 +651,22 @@ class WatchLinkService : Service() {
                 }
             }
 
-            val used = HashMap<Int, String>()
-            for (slot in 0 until WatchInstall.SLOTS) {
-                val reply = link.call(FirmwareChannel.INFO, byteArrayOf(slot.toByte())) ?: continue
-                if (reply.size > 1 && reply[0].toInt() == 0) {
-                    used[slot] =
-                        try {
-                            WatchInstall.parseHeader(reply.copyOfRange(1, minOf(reply.size, 1 + WatchInstall.HEADER_SIZE))).name
-                        } catch (_: Exception) {
-                            "unknown"
-                        }
-                }
-            }
             val slot =
-                WatchInstall.chooseSlot(header.name, used)
-                    ?: throw IllegalStateException("no free slot; remove an app on the watch first")
-            setInstallState("Uploading ${header.name} to slot $slot", 0)
+                if (packaged.kind == WatchInstall.KIND_LOADER) {
+                    val installed = installedLoaderVersion(link)
+                    if (installed != null && installed > header.version) {
+                        throw IllegalStateException(
+                            "the watch already runs the newer loader " + WatchInstall.loaderDate(installed),
+                        )
+                    }
+                    WatchInstall.LOADER_SLOT
+                } else {
+                    WatchInstall.chooseSlot(header.name, appSlots(link))
+                        ?: throw IllegalStateException("no free slot; remove an app on the watch first")
+                }
+            val where = if (slot == WatchInstall.LOADER_SLOT) "slot L" else "slot $slot"
+            val what = packageTitle(packaged, header)
+            setInstallState(target, "Uploading $what to $where", 0)
 
             val begin =
                 link.call(
@@ -633,7 +699,7 @@ class WatchLinkService : Service() {
                 val percent = offset * 100 / data.size
                 if (percent >= lastPercent + 10 || offset == data.size) {
                     lastPercent = percent
-                    setInstallState("Uploading ${header.name} to slot $slot", percent)
+                    setInstallState(target, "Uploading $what to $where", percent)
                 }
             }
 
@@ -643,21 +709,29 @@ class WatchLinkService : Service() {
                 throw IllegalStateException(WatchInstall.statusName(end[0].toInt() and 255))
             }
 
-            setInstallState("Verifying installed package")
+            setInstallState(target, "Verifying $what")
             val verify = link.call(FirmwareChannel.INFO, byteArrayOf(slot.toByte()))
             val installed =
                 verify?.takeIf { it.size > 1 && it[0].toInt() == 0 }
-                    ?.let { WatchInstall.parseHeader(it.copyOfRange(1, minOf(it.size, 1 + WatchInstall.HEADER_SIZE))).name }
-            if (installed != header.name) {
-                throw IllegalStateException("watch reports slot $slot as ${installed ?: "empty"}")
+                    ?.let { WatchInstall.parseHeader(it.copyOfRange(1, minOf(it.size, 1 + WatchInstall.HEADER_SIZE))) }
+            if (installed == null || installed.name != header.name || installed.version != header.version) {
+                throw IllegalStateException(
+                    "watch reports $where as " +
+                        (installed?.let { "${it.name} ${WatchInstall.versionText(it.version)}" } ?: "empty"),
+                )
             }
-            setInstallState("Installed ${header.name} v${WatchInstall.versionText(header.version)} to slot $slot")
-            Log.i(TAG, "installed ${header.name} v${WatchInstall.versionText(header.version)} to slot $slot")
+            val done = "Installed $what to $where"
+            setInstallState(target, done, running = false)
+            Log.i(TAG, done)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            Log.w(TAG, "watch package install failed", error)
-            setInstallState("Install failed: ${error.message ?: error.javaClass.simpleName}")
+            Log.w(TAG, "watch ${packaged.asset} install failed", error)
+            setInstallState(
+                target,
+                "Install failed: ${error.message ?: error.javaClass.simpleName}",
+                running = false,
+            )
         }
     }
 
@@ -806,6 +880,7 @@ class WatchLinkService : Service() {
         private const val NOTIFICATION_ID = 0x77A7
         private const val NOTIFICATION_TITLE = "Metrolist watch link"
         private const val PACKAGE_ASSET = "metrolist.wp2app"
+        private const val LOADER_ASSET = "loader.wp2app"
 
         /** How long a queue tap has to become the current song before the watch is told it did not switch. */
         private const val QUEUE_SWITCH_MS = 5_000L
@@ -814,6 +889,7 @@ class WatchLinkService : Service() {
         private const val ACTION_STOP = "com.metrolist.music.action.WATCH_LINK_STOP"
         private const val ACTION_RECONNECT = "com.metrolist.music.action.WATCH_LINK_RECONNECT"
         private const val ACTION_INSTALL = "com.metrolist.music.action.WATCH_LINK_INSTALL"
+        private const val ACTION_INSTALL_LOADER = "com.metrolist.music.action.WATCH_LINK_INSTALL_LOADER"
 
         /** Turns the switch on and starts holding the link. */
         fun start(context: Context) {
@@ -844,6 +920,14 @@ class WatchLinkService : Service() {
                 start(context)
             }
             intent(context, ACTION_INSTALL)
+        }
+
+        /** Starts or queues an install of the bundled App Loader into slot L, from Settings → Watch. */
+        fun installLoader(context: Context) {
+            if (!WatchSettings.enabled(context)) {
+                start(context)
+            }
+            intent(context, ACTION_INSTALL_LOADER)
         }
 
         private fun intent(
