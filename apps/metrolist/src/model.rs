@@ -58,6 +58,10 @@ pub const NAME_MAX: usize = 20;
 /// No node, no item id.
 pub const NONE: u8 = 0xFF;
 
+/// Where the phone can play: its own speaker, its earphones, a Cast device, the watch. `O` carries at most this
+/// many rows (128 bytes with 20-byte names).
+pub const MAX_OUTPUTS: usize = 6;
+
 pub const HELLO: u8 = b'?';
 pub const BROWSE: u8 = b'b';
 pub const PLAY: u8 = b'p';
@@ -82,6 +86,36 @@ pub const LIST_NONE: u8 = b'X';
 pub const QUEUE: u8 = b'Q';
 pub const QUEUE_ITEMS: u8 = b'J';
 pub const HEARTBEAT: u8 = b'H';
+pub const OUTPUTS: u8 = b'O';
+
+/// Where the sound plays: ask for the list (`y`), then ask for one of its ids (`y id`).
+pub const OUTPUTS_REQ: u8 = b'y';
+
+/// Streaming credit: the next ADPCM block the watch wants and how many still fit the loader's queue.
+pub const CREDIT: u8 = b'F';
+
+/// The watch's speaker is open: send blocks.
+pub const READY: u8 = b'R';
+
+/// The watch's own volume, set on its crown while it plays the stream.
+pub const WATCH_VOLUME: u8 = b'V';
+
+/// The watch left the app while the phone was streaming to it: stop sending.
+pub const STREAM_LEAVE: u8 = b's';
+
+/// Phone -> watch, the watch's own speaker: open, one ADPCM block, volume, title, exciter, stop.
+pub const STREAM_OPEN: u8 = b'o';
+pub const STREAM_BLOCK: u8 = b'a';
+pub const STREAM_VOLUME: u8 = b'v';
+pub const STREAM_TITLE: u8 = b't';
+pub const STREAM_EXCITER: u8 = b'x';
+pub const STREAM_STOP: u8 = b'c';
+
+/// `O` kinds, in the order the phone lists them: `sel` names the one in use.
+pub const OUT_PHONE: u8 = 0;
+pub const OUT_EARPHONES: u8 = 1;
+pub const OUT_CAST: u8 = 2;
+pub const OUT_WATCH: u8 = 3;
 
 /// `K` ack codes: the phone switched to the requested song, refused the command, or did not confirm.
 pub const ACK: u8 = b'K';
@@ -201,6 +235,31 @@ impl Item {
 }
 
 /// What a frame changed; the device redraws only that.
+/// One place the phone can play the sound.
+#[derive(Clone, Copy)]
+pub struct Output {
+    pub id: u8,
+    /// [`OUT_PHONE`], [`OUT_EARPHONES`], [`OUT_CAST`] or [`OUT_WATCH`].
+    pub kind: u8,
+    pub nlen: u8,
+    pub name: [u8; NAME_MAX],
+    /// A dot in front of the row, RGB565: the kind's colour (the app's own, no artwork is involved).
+    pub colour: u16,
+}
+
+impl Output {
+    pub const EMPTY: Output =
+        Output { id: NONE, kind: OUT_PHONE, nlen: 0, name: [0; NAME_MAX], colour: 0x2966 };
+
+    pub fn label(&self) -> &str {
+        text(&self.name, self.nlen)
+    }
+
+    pub fn is_watch(&self) -> bool {
+        self.kind == OUT_WATCH
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Effect {
     pub now: bool,
@@ -213,6 +272,8 @@ pub struct Effect {
     pub ack: bool,
     /// The queue (`Q` / `J`) changed.
     pub queue: bool,
+    /// The outputs or the one in use (`O`) changed.
+    pub outputs: bool,
 }
 
 pub struct Model {
@@ -252,6 +313,12 @@ pub struct Model {
     pub queue_ready: bool,
     /// Bumped on every queue frame, so the device rebuilds the queue page only when it changed.
     pub queue_version: u8,
+    /// Where the phone can play, and which of them it uses now (`NONE` until the phone answers).
+    pub outputs: [Output; MAX_OUTPUTS],
+    pub output_count: u8,
+    pub output_sel: u8,
+    /// Bumped on every `O`, so the output page is drawn again only when it changed.
+    pub output_version: u8,
 }
 
 impl Model {
@@ -284,6 +351,10 @@ impl Model {
             queue_current: 0,
             queue_ready: false,
             queue_version: 0,
+            outputs: [Output::EMPTY; MAX_OUTPUTS],
+            output_count: 0,
+            output_sel: NONE,
+            output_version: 0,
         }
     }
 
@@ -376,6 +447,37 @@ impl Model {
 
     pub fn queue_play_frame(index: u8) -> [u8; 4] {
         [b'M', b'1', QUEUE_PLAY, index.min(MAX_ITEMS as u8 - 1)]
+    }
+
+    /// Ask the phone where it can play.
+    pub fn outputs_frame() -> [u8; 3] {
+        [b'M', b'1', OUTPUTS_REQ]
+    }
+
+    /// Ask the phone for the sound on `id`'s device (`O`'s ids).
+    pub fn select_output_frame(id: u8) -> [u8; 4] {
+        [b'M', b'1', OUTPUTS_REQ, id]
+    }
+
+    /// Streaming credit: the next ADPCM block the watch wants and how many fit behind it.
+    pub fn credit_frame(next: u16, room: u8) -> [u8; 6] {
+        let [lo, hi] = next.to_le_bytes();
+        [b'M', b'1', CREDIT, lo, hi, room]
+    }
+
+    /// The watch's speaker is open: send blocks.
+    pub fn ready_frame() -> [u8; 3] {
+        [b'M', b'1', READY]
+    }
+
+    /// The watch's own volume, changed on its crown while it plays the stream.
+    pub fn watch_volume_frame(level: u8) -> [u8; 4] {
+        [b'M', b'1', WATCH_VOLUME, level.min(100)]
+    }
+
+    /// The app is leaving: the phone stops sending blocks to a speaker that is gone.
+    pub fn stream_leave_frame() -> [u8; 3] {
+        [b'M', b'1', STREAM_LEAVE]
     }
 
     /// The phone answered recently enough to trust the state.
@@ -620,6 +722,61 @@ impl Model {
         Effect { queue: true, ..Effect::default() }
     }
 
+    /// `O` sel n (id kind nlen name colour:u16le)*: where the phone can play, and the one in use.
+    fn output_list(&mut self, msg: &[u8]) -> Effect {
+        if msg.len() < 5 {
+            return Effect::default();
+        }
+        let sel = msg[3];
+        let n = msg[4] as usize;
+        if n > MAX_OUTPUTS {
+            return Effect::default();
+        }
+        let mut p = 5;
+        let mut rows = [Output::EMPTY; MAX_OUTPUTS];
+        for slot in rows.iter_mut().take(n) {
+            if p + 3 > msg.len() {
+                return Effect::default();
+            }
+            let id = msg[p];
+            let kind = msg[p + 1];
+            let nlen = msg[p + 2] as usize;
+            p += 3;
+            if kind > OUT_WATCH || nlen > NAME_MAX || p + nlen + 2 > msg.len() {
+                return Effect::default();
+            }
+            let mut name = [0u8; NAME_MAX];
+            name[..nlen].copy_from_slice(&msg[p..p + nlen]);
+            if core::str::from_utf8(&name[..nlen]).is_err() {
+                return Effect::default();
+            }
+            p += nlen;
+            let colour = u16::from_le_bytes([msg[p], msg[p + 1]]);
+            p += 2;
+            *slot = Output { id, kind, nlen: nlen as u8, name, colour };
+        }
+        if p != msg.len() {
+            return Effect::default();
+        }
+        // The one in use has to be one of the rows (or `NONE` while the phone decides).
+        if sel != NONE && !rows.iter().take(n).any(|o| o.id == sel) {
+            return Effect::default();
+        }
+        self.outputs = rows;
+        self.output_count = n as u8;
+        self.output_sel = sel;
+        self.output_version = self.output_version.wrapping_add(1);
+        Effect { outputs: true, ..Effect::default() }
+    }
+
+    /// The output the phone uses now, when it is the watch's own speaker.
+    pub fn playing_on_watch(&self) -> bool {
+        self.outputs
+            .iter()
+            .take(self.output_count as usize)
+            .any(|o| o.id == self.output_sel && o.is_watch())
+    }
+
     fn list_end(&mut self, msg: &[u8]) -> Effect {
         if msg.len() != 5 || msg[3] != self.list_node {
             return Effect::default();
@@ -656,6 +813,7 @@ impl Model {
             LIST_NONE => self.list_none(msg),
             QUEUE => self.queue_begin(msg),
             QUEUE_ITEMS => self.queue_items(msg),
+            OUTPUTS => self.output_list(msg),
             HEARTBEAT if msg.len() == 3 => Effect { heartbeat: true, ..Effect::default() },
             ACK if msg.len() == 4 && msg[3] <= ACK_NO_SWITCH => {
                 self.ack = msg[3];

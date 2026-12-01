@@ -74,6 +74,15 @@ class WatchLinkService : Service() {
     private var searchJob: Job? = null
     private var installRequest: WatchInstallTarget? = null
 
+    /** Where this phone can play, for the watch's "Play on" page. */
+    private val outputs by lazy { WatchOutputs(this) }
+
+    /** The phone's player into the watch's speaker, while the watch is the output. */
+    private val stream by lazy { WatchStream { frame -> channel?.send(frame) } }
+
+    /** The local volume the stream muted, put back when the watch stops being the output. */
+    private var mutedVolume: Float? = null
+
     @Volatile
     private var channel: WatchChannel? = null
 
@@ -178,6 +187,7 @@ class WatchLinkService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { stream.stop() }
         stopLink()
         scope.cancel()
         super.onDestroy()
@@ -316,6 +326,8 @@ class WatchLinkService : Service() {
                 WatchProtocol.Command.Hello -> {
                     sendNow(link, snapshot())
                     sendCategories(link)
+                    // A watch app that just started has no speaker open: open it again, from block 0.
+                    if (stream.running) stream.ready()
                 }
 
                 is WatchProtocol.Command.Browse -> {
@@ -347,12 +359,29 @@ class WatchLinkService : Service() {
                 is WatchProtocol.Command.QueuePlay -> playQueue(link, command.index)
 
                 is WatchProtocol.Command.Search -> search(link, command.query)
+
+                WatchProtocol.Command.Outputs -> sendOutputs(link)
+
+                is WatchProtocol.Command.SelectOutput -> selectOutput(link, command.id)
+
+                is WatchProtocol.Command.Credit -> stream.credit(command.next, command.room)
+
+                WatchProtocol.Command.Ready -> stream.ready()
+
+                is WatchProtocol.Command.WatchVolume -> stream.volume = command.level / 100f
+
+                WatchProtocol.Command.StreamLeave -> stopWatchStream()
             }
             // Authoritative state after every command: the watch never keeps an optimistic value.
             if (command !is WatchProtocol.Command.Hello &&
                 command !is WatchProtocol.Command.Browse &&
                 command !is WatchProtocol.Command.Queue &&
-                command !is WatchProtocol.Command.Search
+                command !is WatchProtocol.Command.Search &&
+                command !is WatchProtocol.Command.Outputs &&
+                command !is WatchProtocol.Command.Credit &&
+                command !is WatchProtocol.Command.Ready &&
+                command !is WatchProtocol.Command.WatchVolume &&
+                command !is WatchProtocol.Command.StreamLeave
             ) {
                 sendNow(link, snapshot())
             }
@@ -388,7 +417,9 @@ class WatchLinkService : Service() {
             liked = song != null && SongLibraryState.isInLibrary(song),
             hasTrack = song != null,
             positionPercent = if (duration > 0L) ((position * 100L) / duration).toInt().coerceIn(0, 100) else 0,
-            volumePercent = (volume * 100f).roundToInt().coerceIn(0, 100),
+            // While the watch plays the stream, the phone's own sink is muted and the level the user sees on the watch
+            // is the stream's, set by the watch's crown.
+            volumePercent = (if (stream.running) stream.volume else volume).times(100f).roundToInt().coerceIn(0, 100),
             title = song?.let { it.customTitle ?: it.title }.orEmpty(),
             artist = song?.artists?.joinToString(", ") { it.name }.orEmpty(),
             colour = colour,
@@ -409,6 +440,76 @@ class WatchLinkService : Service() {
     ) {
         runCatching { link.send(frame) }
             .onFailure { Log.w(TAG, "sending $what failed (${frame.size} B)", it) }
+    }
+
+    /** The watch's "Play on" page: what this phone can play on, and which one it uses now. */
+    private suspend fun sendOutputs(link: WatchChannel) {
+        // The page is the only place that asks the cast manager to look around; a receiver found later shows up on
+        // the next answer, not on this one.
+        runCatching { player.startCastDiscovery() }
+        val rows = outputs.list(player.castDevices.value, stream.running)
+        send(link, WatchProtocol.outputs(selectedOutput(rows), rows.map { it.toProtocol() }), "outputs")
+    }
+
+    private fun selectedOutput(rows: List<WatchOutput>): Int? {
+        if (stream.running) return WatchOutputs.ID_WATCH
+        val cast = player.castState.value
+        if (cast.isConnected) {
+            val name = cast.device?.name
+            rows.firstOrNull { it.kind == WatchProtocol.OUT_CAST && it.name == name }?.let { return it.id }
+            return null
+        }
+        return WatchOutputs.ID_PHONE
+    }
+
+    /** Moves the sound to `id`, then tells the watch what is in use: never an optimistic value. */
+    private suspend fun selectOutput(
+        link: WatchChannel,
+        id: Int,
+    ) {
+        val rows = outputs.list(player.castDevices.value, stream.running)
+        val picked = rows.firstOrNull { it.id == id }
+        if (picked == null) {
+            sendOutputs(link)
+            return
+        }
+        when (picked.kind) {
+            WatchProtocol.OUT_WATCH -> startWatchStream()
+            WatchProtocol.OUT_CAST -> {
+                stopWatchStream()
+                player.castDevices.value.getOrNull(id - 100)?.let { player.castTo(it) }
+            }
+            WatchProtocol.OUT_EARPHONES -> {
+                stopWatchStream()
+                player.disconnectCast()
+                outputs.routeToEarphones(true)
+            }
+            else -> {
+                stopWatchStream()
+                player.disconnectCast()
+                outputs.routeToEarphones(false)
+            }
+        }
+        sendOutputs(link)
+    }
+
+    /**
+     * The watch is the output: the player keeps decoding (it is the source), the phone's own sink is muted so the room
+     * does not hear the song twice, and the tap starts feeding the stream.
+     */
+    private suspend fun startWatchStream() {
+        if (stream.running) return
+        mutedVolume = player.volume.value
+        withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(0f) }
+        stream.ready()
+    }
+
+    private suspend fun stopWatchStream() {
+        if (!stream.running) return
+        stream.stop()
+        val restore = mutedVolume
+        mutedVolume = null
+        if (restore != null) withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(restore) }
     }
 
     private suspend fun sendCategories(link: WatchChannel) {

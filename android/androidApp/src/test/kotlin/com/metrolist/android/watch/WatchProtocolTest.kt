@@ -244,6 +244,70 @@ class WatchProtocolTest {
     }
 
     @Test
+    fun outputsAndTheStreamFrames() {
+        val rows =
+            listOf(
+                WatchProtocol.Output(0, WatchProtocol.OUT_PHONE, "This phone", 0x5AEB),
+                WatchProtocol.Output(1, WatchProtocol.OUT_EARPHONES, "Buds", 0x2D6A),
+                WatchProtocol.Output(2, WatchProtocol.OUT_CAST, "Living room", 0x5C9F),
+                WatchProtocol.Output(250, WatchProtocol.OUT_WATCH, "This watch", 0x6C9E),
+            )
+        val frame = WatchProtocol.outputs(250, rows)
+        assertTrue(frame.size <= WatchProtocol.MAX_MESSAGE)
+        assertEquals("M1O", ascii(frame.copyOfRange(0, 3)))
+        assertEquals(250, frame[3].toInt() and 0xFF)
+        assertEquals(4, frame[4].toInt())
+        // Six rows with long names still make one frame: the names share what is left, as the categories do.
+        val long =
+            WatchProtocol.outputs(
+                0,
+                List(WatchProtocol.MAX_OUTPUTS) { WatchProtocol.Output(it, WatchProtocol.OUT_CAST, "x".repeat(40), 0) },
+            )
+        assertTrue(long.size <= WatchProtocol.MAX_MESSAGE)
+
+        assertEquals(WatchProtocol.Command.Outputs, WatchProtocol.parse("M1y".toByteArray()))
+        assertEquals(WatchProtocol.Command.SelectOutput(250), WatchProtocol.parse(byteArrayOf(77, 49, 121, 250.toByte())))
+        assertEquals(WatchProtocol.Command.Credit(0x0102, 5), WatchProtocol.parse(byteArrayOf(77, 49, 70, 2, 1, 5)))
+        assertEquals(WatchProtocol.Command.Ready, WatchProtocol.parse("M1R".toByteArray()))
+        assertEquals(WatchProtocol.Command.WatchVolume(40), WatchProtocol.parse(byteArrayOf(77, 49, 86, 40)))
+        assertEquals(WatchProtocol.Command.StreamLeave, WatchProtocol.parse("M1s".toByteArray()))
+        assertNull(WatchProtocol.parse(byteArrayOf(77, 49, 70, 2, 1)))
+        assertNull(WatchProtocol.parse(byteArrayOf(77, 49, 86, 101)))
+        assertNull(WatchProtocol.parse(byteArrayOf(77, 49, 70, 2, 1, 5, 0)))
+    }
+
+    @Test
+    fun audioFramesFitTheChannel() {
+        assertEquals("M1o\u0010\u0001", ascii(WatchProtocol.audioOpen(16, upsample = true)))
+        val block = WatchProtocol.audioBlock(0x0102, ByteArray(3 + WatchProtocol.STREAM_CODES))
+        assertEquals(5 + 3 + WatchProtocol.STREAM_CODES, block.size)
+        assertTrue(block.size <= WatchProtocol.MAX_MESSAGE)
+        assertEquals("M1a\u0002\u0001", ascii(block.copyOfRange(0, 5)))
+        assertEquals("M1c", ascii(WatchProtocol.audioStop()))
+        // The volume is clamped to 100 (0x64), the most the watch has.
+        assertEquals("M1v\u0064", ascii(WatchProtocol.audioVolume(140)))
+    }
+
+    @Test
+    fun theAdpcmEncoderKeepsItsOwnState() {
+        val encoder = WatchAudioCodec.Encoder()
+        val silence = ShortArray(WatchAudioCodec.BLOCK_SAMPLES)
+        val block = WatchAudioCodec.block(encoder, silence, silence.size)
+        assertEquals(3 + WatchProtocol.STREAM_CODES, block.size)
+        // A block of silence: no step, predictor stays at 0 and the codes are all the zero code.
+        assertEquals(0, block[0].toInt())
+        assertEquals(0, block[2].toInt())
+        // A block's header is the state before it, so the first block of a loud stream still starts at 0; the next one
+        // carries where the encoder got to, which is what the watch's decoder picks up from.
+        val loud = ShortArray(WatchAudioCodec.BLOCK_SAMPLES) { 8000 }
+        WatchAudioCodec.block(encoder, loud, loud.size)
+        val second = WatchAudioCodec.block(encoder, loud, loud.size)
+        val predictor = (second[0].toInt() and 0xFF) or ((second[1].toInt() and 0xFF) shl 8)
+        assertTrue(predictor > 1000)
+        assertTrue(second[2].toInt() in 0..88)
+    }
+
+    @Test
     fun rgb565PacksTheTopBits() {
         assertEquals(0xF800, WatchProtocol.rgb565(0xFF0000))
         assertEquals(0x07E0, WatchProtocol.rgb565(0x00FF00))

@@ -428,6 +428,8 @@ class ExoPlaybackPlayer(
             SilenceSkippingSupport(
                 context,
                 normalization,
+                // The watch's speaker, when it is the output: a tee that copies the player's PCM (`WatchSpeaker.kt`).
+                com.metrolist.android.watch.WatchTeeAudioProcessor(),
                 onAudioOutputEvent = { event, details ->
                     scope.launch {
                         recordPlaybackState(

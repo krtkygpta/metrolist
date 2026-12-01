@@ -44,7 +44,7 @@ No account, sign-in, cookie, token, track URL or file path ever crosses the Blue
    before 0.13.1 used the builder's debug key, so uninstall one of those first: Android refuses an update signed by a
    different certificate. Then sign in to YouTube Music inside the app.
 2. **On the phone** — open **Settings → Watch**, turn the watch link on, and use **Install Metrolist on watch** to
-   push the watch app through the same Bluetooth link. The same page has **Install App Loader (2026-11-27)**,
+   push the watch app through the same Bluetooth link. The same page has **Install App Loader (2026-11-30)**,
    which uploads the App Loader this app needs into slot L — the one FMC lists under Experimental — and asks
    first, explaining the risk.
 3. **On the watch** — open Metrolist from the Apps row. The player is also available as a page (long press its row →
@@ -56,8 +56,9 @@ from a PC.
 ## Requirements
 
 - A CMF Watch Pro 2 with the [FMC patched firmware and App Loader](https://fmc.freethinkel.dev/firmware): the channel
-  key needs a stub and loader from 2026-11-13 or newer, and this app (it owns Back, pages the controller sideways and
-  draws with the stock LVGL widgets) the App Loader of 2026-11-27, `loader-2026-11-27-2018e1a.wp2app` (cmf-watch-sdk `2018e1a`, still listed under
+  key needs a stub and loader from 2026-11-13 or newer, and this app (it owns Back, pages the controller sideways,
+  draws with the stock LVGL widgets and plays streamed audio through the loader's speaker) the App Loader of
+  2026-11-30, `loader-2026-11-30-b1128d6.wp2app` (cmf-watch-sdk `b1128d6`, still listed under
   Experimental in FMC, so pick it from there). Stock firmware has no app channel at all.
 - Android 9 or newer on the phone, with the Nothing X app still installed — the link rides the existing bond.
 - One central at a time: while the phone is connected, no other device (a Mac, say) can hold the watch.

@@ -1,0 +1,250 @@
+/*
+ * Metrolist Project (C) 2026
+ * Licensed under GPL-3.0 | See git history for contributors
+ */
+
+package com.metrolist.android.watch
+
+import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.UnstableApi
+import com.metrolist.shared.cast.CastDevice
+import java.nio.ByteOrder
+
+/**
+ * The watch as one of the phone's outputs.
+ *
+ * The player's decoded PCM is copied out of Media3's processor chain into a one-second ring ([WatchAudioTap]), and a
+ * coroutine turns it into 10.67 kHz IMA ADPCM blocks and sends them while the watch reports credit. Muting the
+ * phone's own sink hides the duplicate: the tap sits before the sink's volume, so the stream keeps its level.
+ */
+internal object WatchAudioTap {
+    /** Set while the watch is the output: off, the tee costs one flag read per buffer. */
+    @Volatile
+    var enabled: Boolean = false
+
+    private val lock = Any()
+    private var samples = ShortArray(0)
+    private var read = 0
+    private var size = 0
+
+    @Volatile
+    var sampleRate: Int = 0
+        private set
+
+    @Volatile
+    var channels: Int = 0
+        private set
+
+    fun configure(
+        rate: Int,
+        channelCount: Int,
+    ) {
+        synchronized(lock) {
+            if (rate == sampleRate && channelCount == channels) return
+            sampleRate = rate
+            channels = channelCount
+            // A second of the player's own PCM: enough to ride out a link stall without growing with it.
+            samples = ShortArray((rate * channelCount).coerceAtLeast(1))
+            read = 0
+            size = 0
+        }
+    }
+
+    fun write(
+        source: ShortArray,
+        count: Int,
+    ) {
+        if (!enabled || count <= 0) return
+        synchronized(lock) {
+            val capacity = samples.size
+            if (capacity == 0) return
+            var n = minOf(count, capacity)
+            if (n == capacity) {
+                // A whole second's backlog: nothing older can still matter, the link is far behind.
+                read = 0
+                size = 0
+            }
+            var at = count - n
+            while (n > 0) {
+                val tail = (read + size) % capacity
+                val run = minOf(n, capacity - tail, capacity - size)
+                if (run <= 0) break
+                source.copyInto(samples, tail, at, at + run)
+                size += run
+                at += run
+                n -= run
+            }
+        }
+    }
+
+    /** Copies up to `dest.size` samples out, oldest first; returns how many. */
+    fun read(dest: ShortArray): Int {
+        synchronized(lock) {
+            if (size == 0) return 0
+            val n = minOf(dest.size, size)
+            var at = 0
+            while (at < n) {
+                val run = minOf(n - at, samples.size - read)
+                samples.copyInto(dest, at, read, read + run)
+                at += run
+                read = (read + run) % samples.size
+            }
+            size -= n
+            return n
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            read = 0
+            size = 0
+        }
+    }
+}
+
+/** Media3's tee: the player's last PCM stage before the sink, read and passed through untouched. */
+@OptIn(UnstableApi::class)
+internal class WatchTeeAudioProcessor : BaseAudioProcessor() {
+    private var scratch = ShortArray(0)
+
+    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
+        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) return AudioProcessor.AudioFormat.NOT_SET
+        WatchAudioTap.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: java.nio.ByteBuffer) {
+        val size = inputBuffer.remaining()
+        if (size == 0) return
+        val count = size / 2
+        if (scratch.size < count) scratch = ShortArray(count)
+        // Media3 PCM buffers use the native byte order, which the short view inherits.
+        inputBuffer.order(ByteOrder.nativeOrder()).asShortBuffer().get(scratch, 0, count)
+        inputBuffer.position(inputBuffer.limit())
+        if (WatchAudioTap.enabled) WatchAudioTap.write(scratch, count)
+        val output = replaceOutputBuffer(size)
+        // The tee copies: the samples go on to the sink unchanged.
+        output.order(ByteOrder.nativeOrder()).asShortBuffer().put(scratch, 0, count)
+        output.position(count * 2)
+        output.flip()
+    }
+}
+
+/** One row of the watch's "Play on" page. */
+internal data class WatchOutput(
+    val id: Int,
+    val kind: Int,
+    val name: String,
+    val colour: Int,
+) {
+    fun toProtocol(): WatchProtocol.Output = WatchProtocol.Output(id, kind, name, colour)
+}
+
+/**
+ * Where this phone can play: its speaker, its Bluetooth audio devices, the Cast receivers Metrolist discovered, and
+ * this watch. Ids are the phone's: they stay stable while the service runs.
+ */
+internal class WatchOutputs(
+    private val context: Context,
+) {
+    private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    companion object {
+        const val ID_PHONE = 0
+        const val ID_WATCH = 250
+        private const val ID_BLUETOOTH = 1
+        private const val ID_CAST = 100
+
+        private val EARPHONE_TYPES =
+            setOf(
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                AudioDeviceInfo.TYPE_BLE_HEADSET,
+                AudioDeviceInfo.TYPE_BLE_SPEAKER,
+                AudioDeviceInfo.TYPE_BLE_BROADCAST,
+                AudioDeviceInfo.TYPE_HEARING_AID,
+                AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                AudioDeviceInfo.TYPE_USB_HEADSET,
+            )
+    }
+
+    /**
+     * The list, in the order the watch shows it: the phone, the earphones it has, the Cast receivers it found, and
+     * this watch last so its row is always the same one.
+     */
+    fun list(
+        castDevices: List<CastDevice>,
+        watching: Boolean,
+    ): List<WatchOutput> {
+        val rows = ArrayList<WatchOutput>(WatchProtocol.MAX_OUTPUTS)
+        rows += WatchOutput(ID_PHONE, WatchProtocol.OUT_PHONE, "This phone", 0x5AEB)
+        audioDevices().forEachIndexed { index, device ->
+            if (rows.size < WatchProtocol.MAX_OUTPUTS - 2) {
+                rows +=
+                    WatchOutput(
+                        ID_BLUETOOTH + index,
+                        WatchProtocol.OUT_EARPHONES,
+                        deviceName(device),
+                        0x2D6A,
+                    )
+            }
+        }
+        castDevices.take(WatchProtocol.MAX_OUTPUTS - rows.size - 1).forEachIndexed { index, device ->
+            rows += WatchOutput(ID_CAST + index, WatchProtocol.OUT_CAST, device.name, 0x5C9F)
+        }
+        rows += WatchOutput(ID_WATCH, WatchProtocol.OUT_WATCH, "This watch", 0x6C9E)
+        return rows.take(WatchProtocol.MAX_OUTPUTS)
+    }
+
+    /** Which id the sound is on now, as far as the phone can tell. */
+    fun selected(
+        castConnected: Boolean,
+        watching: Boolean,
+    ): Int? =
+        when {
+            watching -> ID_WATCH
+            castConnected -> null
+            else -> ID_PHONE
+        }
+
+    /** True when the phone has earphones for the watch to offer. */
+    fun hasEarphones(): Boolean = audioDevices().isNotEmpty()
+
+    private fun audioDevices(): List<AudioDeviceInfo> =
+        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.type in EARPHONE_TYPES }
+            .sortedBy { it.id }
+
+    private fun deviceName(device: AudioDeviceInfo): String {
+        val name = device.productName?.toString()?.trim().orEmpty()
+        if (name.isNotEmpty()) return name
+        return when (device.type) {
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth"
+            AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER -> "Bluetooth LE"
+            AudioDeviceInfo.TYPE_HEARING_AID -> "Hearing aid"
+            else -> "Headphones"
+        }
+    }
+
+    /**
+     * Moves the phone's own audio between its speaker and its earphones. Android has no way to *choose* a media
+     * output for the app; the platform routes to A2DP while it is on, so leaving the speaker means turning the
+     * A2DP route off, which is what the (deprecated) call does and what every music app does for this.
+     */
+    @Suppress("DEPRECATION")
+    fun routeToEarphones(on: Boolean) {
+        runCatching { audio.setBluetoothA2dpOn(on) }
+        if (!on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // The speaker is what is left once A2DP is off; nothing else to ask for.
+            runCatching { audio.clearCommunicationDevice() }
+        }
+    }
+}

@@ -68,6 +68,9 @@ const PILL_H: i32 = 54;
 const PILL_X: i16 = 64;
 const PILL_R: i32 = 20;
 
+/// The player's bottom row with three pills: Volume, Queue and Output side by side at -PILL_3X, 0 and +PILL_3X.
+const PILL_3X: i16 = 122;
+
 // The glow behind the player: the artwork's colour as concentric opaque bands, because LVGL here has no radial
 // gradient. Stacking see-through circles was a mistake: at 16-bit colour a nearly transparent layer rounds away to
 // nothing, so the circles left no glow at all. Bands drawn as full-circle arcs hold the colour exactly.
@@ -127,6 +130,7 @@ pub enum Kind {
     Browse,
     List,
     Search,
+    Devices,
 }
 
 /// What the app reacts to on the current screen; unused handles are `ROOT` (never an event target).
@@ -151,6 +155,8 @@ pub struct Screen {
     pub glow: [Obj; GLOW_BANDS],
     pub vol: Obj,
     pub queue_btn: Obj,
+    /// The player's Output pill: it opens the "Play on" page.
+    pub out_btn: Obj,
     /// The queue screen's fixed Back pill (`ROOT` elsewhere): it only goes back.
     pub back_btn: Obj,
     /// The play button's two icons (bitmaps): one flag record each, so the two can never be left showing at once.
@@ -190,6 +196,7 @@ const EMPTY: Screen = Screen {
     glow: [ROOT; GLOW_BANDS],
     vol: ROOT,
     queue_btn: ROOT,
+    out_btn: ROOT,
     back_btn: ROOT,
     pause_icon: ROOT,
     play_icon: ROOT,
@@ -283,6 +290,28 @@ fn icon_pill(b: &mut Batch, flush: Flush, parent: Obj, x: i16, y: i16, bm: &Bitm
     b.style(pill, Prop::BorderWidth, 0, 0)?;
     b.events(pill, &[Ev::Clicked])?;
     icon(b, flush, pill, bm, 0, 0)?;
+    Ok(pill)
+}
+
+/// A rounded-rectangle pill with one word in it, in the icon pills' own black: the player's Output control, which has
+/// no glyph of its own in the Material set the app carries.
+fn text_pill(b: &mut Batch, parent: Obj, x: i16, label: &str) -> Result<Obj, LvError> {
+    let pill = b.create(Class::Btn, parent)?;
+    b.size(pill, PILL_W, PILL_H)?;
+    b.align(pill, Align::Center, x, BOTTOM_Y)?;
+    b.style(pill, Prop::Radius, 0, PILL_R)?;
+    b.style(pill, Prop::BgColor, 0, stock::BLACK)?;
+    b.style(pill, Prop::BgOpa, 0, 255)?;
+    b.style(pill, Prop::BgColor, stock::PRESSED, WHITE)?;
+    b.style(pill, Prop::BgOpa, stock::PRESSED, 40)?;
+    b.style(pill, Prop::BorderWidth, 0, 0)?;
+    b.events(pill, &[Ev::Clicked])?;
+    let text = b.create(Class::Label, pill)?;
+    b.text(text, label)?;
+    b.style(text, Prop::TextFont, 0, F24 as i32)?;
+    b.style(text, Prop::TextColor, 0, WHITE)?;
+    b.align(text, Align::Center, 0, 0)?;
+    b.flags(text, &[], &[Flag::Clickable, Flag::Scrollable])?;
     Ok(pill)
 }
 
@@ -660,8 +689,9 @@ pub fn controller(b: &mut Batch, flush: Flush, m: &Model, clock: &str) -> Result
     s.next = round_btn(b, body, SIDE, SIDE_X, DISC_Y, stock::BLACK, 255)?;
     icon(b, flush, s.next, &bitmaps::SKIP_NEXT, 0, 0)?;
 
-    s.vol = icon_pill(b, flush, body, -PILL_X, BOTTOM_Y, &bitmaps::VOLUME_UP)?;
-    s.queue_btn = icon_pill(b, flush, body, PILL_X, BOTTOM_Y, &bitmaps::QUEUE_MUSIC)?;
+    s.vol = icon_pill(b, flush, body, -PILL_3X, BOTTOM_Y, &bitmaps::VOLUME_UP)?;
+    s.queue_btn = icon_pill(b, flush, body, 0, BOTTOM_Y, &bitmaps::QUEUE_MUSIC)?;
+    s.out_btn = text_pill(b, body, PILL_3X, "Output")?;
 
     show_now(b, flush, &s, m, false)?;
     Ok(s)
@@ -669,6 +699,54 @@ pub fn controller(b: &mut Batch, flush: Flush, m: &Model, clock: &str) -> Result
 
 /// The phone's queue: the current entry filled, each row a tap that plays that queue position, and a fixed Back pill
 /// at the bottom that only goes back.
+/// The devices the phone can play on, the one in use filled, and a Back button. A tap moves the sound there: choosing
+/// the watch starts the phone's stream to this app (`audio.rs`), choosing anything else stops it.
+pub fn devices(b: &mut Batch, flush: Flush, m: &Model) -> Result<Screen, LvError> {
+    room(b, flush)?;
+    let (page, _bar) = stock::focus_page(b, 0)?;
+    opaque(b, page)?;
+    let mut s = Screen { kind: Kind::Devices, page, ..EMPTY };
+    s.title = heading(b, flush, page, "Play on", stock::FOCUS_ROW_H)?;
+    if m.output_count == 0 {
+        let text = if m.alive(m.last_rx) { "No devices yet" } else { "Waiting for phone" };
+        s.hint = hint(b, flush, page, text)?;
+        s.back_btn = back_button(b, flush)?;
+        return Ok(s);
+    }
+    for i in 0..m.output_count as usize {
+        let o = &m.outputs[i];
+        let row = focus_row(b, flush, page, o.label(), kind_text(o.kind))?;
+        s.rows[i] = row;
+        s.row_ids[i] = o.id;
+        s.row_count = (i + 1) as u8;
+    }
+    s.back_btn = back_button(b, flush)?;
+    show_outputs(b, &s, m)?;
+    Ok(s)
+}
+
+/// The second line of an output row: what the device is, since a Cast receiver and a pair of buds both have names of
+/// their own.
+fn kind_text(kind: u8) -> &'static str {
+    match kind {
+        OUT_PHONE => "Phone speaker",
+        OUT_EARPHONES => "Bluetooth",
+        OUT_CAST => "Cast",
+        OUT_WATCH => "Watch speaker",
+        _ => "",
+    }
+}
+
+/// The output in use is the filled row (the fisheye's CHECKED alone would move with the scroll).
+pub fn show_outputs(b: &mut Batch, s: &Screen, m: &Model) -> Result<(), LvError> {
+    for i in 0..s.row_count as usize {
+        let on = m.output_sel != NONE && s.row_ids[i] == m.output_sel;
+        b.style(s.rows[i], Prop::BgColor, 0, ROW_BG)?;
+        b.style(s.rows[i], Prop::BgOpa, 0, if on { 255 } else { 0 })?;
+    }
+    Ok(())
+}
+
 pub fn queue(b: &mut Batch, flush: Flush, m: &Model) -> Result<Screen, LvError> {
     room(b, flush)?;
     let (page, _bar) = stock::focus_page(b, 0)?;
@@ -1092,6 +1170,7 @@ mod tests {
                 Kind::Queue,
                 Kind::Volume,
                 Kind::Search,
+                Kind::Devices,
                 Kind::Home,
             ] {
                 leave(b, &s).unwrap();
@@ -1104,6 +1183,7 @@ mod tests {
                     Kind::Queue => queue(b, &mut |b| l.flush(b), &m).unwrap(),
                     Kind::Volume => volume(b, &mut |b| l.flush(b), 8).unwrap(),
                     Kind::Search => search(b, &mut |b| l.flush(b), "song").unwrap(),
+                    Kind::Devices => devices(b, &mut |b| l.flush(b), &m).unwrap(),
                 };
                 assert_eq!(s.page, first, "{kind:?} reuses the freed handles");
                 l.flush(b).unwrap();

@@ -47,6 +47,27 @@ internal object WatchProtocol {
     /** The node a search's results are streamed as. It is never part of the browse tree. */
     const val SEARCH_NODE = 250
 
+    /** `O` kinds: what an output is. The watch draws the second line of the row from it. */
+    const val OUT_PHONE = 0
+    const val OUT_EARPHONES = 1
+    const val OUT_CAST = 2
+    const val OUT_WATCH = 3
+
+    /** Output rows on one `O`: 128 bytes with 20-byte names. */
+    const val MAX_OUTPUTS = 6
+
+    /** ADPCM codes in one `a` block: 3 header + 119 code bytes, 5 frame bytes: 127, under the 128 the channel takes. */
+    const val STREAM_CODES = 119
+
+    /** One output of the phone: its speaker, a Bluetooth device, a Cast receiver, or this watch. */
+    internal data class Output(
+        val id: Int,
+        val kind: Int,
+        val name: String,
+        /** RGB565, little endian on the wire: the row's dot. */
+        val colour: Int,
+    )
+
     /** How many of the phone's best matches the watch is shown. */
     const val MAX_SEARCH = 5
 
@@ -66,6 +87,15 @@ internal object WatchProtocol {
     private val QUEUE_PLAY = 'j'.code.toByte()
     private val SEARCH = 'f'.code.toByte()
 
+    /** Where the sound plays: the watch asks for the list, then names one. */
+    private val OUTPUTS_REQ = 'y'.code.toByte()
+
+    /** The stream to the watch's own speaker: its credit, its readiness, its volume, its goodbye. */
+    private val CREDIT = 'F'.code.toByte()
+    private val READY = 'R'.code.toByte()
+    private val WATCH_VOLUME = 'V'.code.toByte()
+    private val STREAM_LEAVE = 's'.code.toByte()
+
     private val NOW = 'S'.code.toByte()
     private val CATEGORIES = 'C'.code.toByte()
     private val LIST_BEGIN = 'B'.code.toByte()
@@ -76,6 +106,13 @@ internal object WatchProtocol {
     private val QUEUE_ITEMS = 'J'.code.toByte()
     private val HEARTBEAT = 'H'.code.toByte()
     private val ACK = 'K'.code.toByte()
+
+    /** The output list, and the watch's own speaker: open, blocks, volume, stop. */
+    private val OUTPUTS = 'O'.code.toByte()
+    private val STREAM_OPEN = 'o'.code.toByte()
+    private val STREAM_BLOCK = 'a'.code.toByte()
+    private val STREAM_VOLUME = 'v'.code.toByte()
+    private val STREAM_STOP = 'c'.code.toByte()
 
     /** `K` ack codes sent to the watch after a play command. */
     const val ACK_PLAYING = 0
@@ -136,6 +173,24 @@ internal object WatchProtocol {
 
         /** Search the library: answer with the best matches as list frames for [SEARCH_NODE]. */
         data class Search(val query: String) : Command
+
+        /** The devices page opened: send the outputs. */
+        data object Outputs : Command
+
+        /** Play on output `id` (an `O` id). */
+        data class SelectOutput(val id: Int) : Command
+
+        /** The watch's speaker took block `next` and has room for `room` more: send them. */
+        data class Credit(val next: Int, val room: Int) : Command
+
+        /** The watch opened its speaker and wants blocks. */
+        data object Ready : Command
+
+        /** The watch's own volume, 0..=100, while it plays the stream. */
+        data class WatchVolume(val level: Int) : Command
+
+        /** The app left: stop sending to its speaker. */
+        data object StreamLeave : Command
     }
 
     /**
@@ -330,6 +385,62 @@ internal object WatchProtocol {
 
     fun heartbeat(): ByteArray = byteArrayOf(MAGIC_A, MAGIC_B, HEARTBEAT)
 
+    /**
+     * `O sel n (id kind nlen name colour:u16le)*`: where the sound can play and which one is in use. Names share what
+     * the frame has left after the fixed fields, the way the root categories do, so a long list is cut rather than
+     * dropped. `sel` is `NONE` while the phone has not decided.
+     */
+    fun outputs(
+        selected: Int?,
+        outputs: List<Output>,
+    ): ByteArray {
+        val kept = outputs.take(MAX_OUTPUTS)
+        val out = ByteArrayOutputStream(MAX_MESSAGE)
+        out.write(MAGIC_A.toInt())
+        out.write(MAGIC_B.toInt())
+        out.write(OUTPUTS.toInt())
+        out.write(selected?.and(0xFF) ?: NONE)
+        out.write(kept.size)
+        var room = (MAX_MESSAGE - 5 - kept.size * 5).coerceAtLeast(0)
+        kept.forEachIndexed { index, output ->
+            val after = kept.size - index - 1
+            val name = clip(output.name, min(MAX_NAME, room - after).coerceAtLeast(0))
+            out.write(output.id and 0xFF)
+            out.write(output.kind)
+            out.write(name.size)
+            out.write(name)
+            writeU16(out, output.colour and 0xFFFF)
+            room -= name.size
+        }
+        return out.toByteArray()
+    }
+
+    /** `o rate up`: open the watch's speaker. `up` streams at 2/3 of `rate` and the app interpolates. */
+    fun audioOpen(
+        rateKhz: Int,
+        upsample: Boolean,
+    ): ByteArray = byteArrayOf(MAGIC_A, MAGIC_B, STREAM_OPEN, rateKhz.toByte(), if (upsample) 1 else 0)
+
+    /** `a seq block`: one IMA ADPCM block, at most [STREAM_CODES] codes (a 128-byte frame). */
+    fun audioBlock(
+        seq: Int,
+        block: ByteArray,
+    ): ByteArray {
+        val out = ByteArray(5 + block.size)
+        out[0] = MAGIC_A
+        out[1] = MAGIC_B
+        out[2] = STREAM_BLOCK
+        out[3] = (seq and 0xFF).toByte()
+        out[4] = ((seq shr 8) and 0xFF).toByte()
+        block.copyInto(out, 5, 0, min(block.size, MAX_MESSAGE - 5))
+        return out
+    }
+
+    fun audioVolume(percent: Int): ByteArray =
+        byteArrayOf(MAGIC_A, MAGIC_B, STREAM_VOLUME, percent.coerceIn(0, 100).toByte())
+
+    fun audioStop(): ByteArray = byteArrayOf(MAGIC_A, MAGIC_B, STREAM_STOP)
+
     /** Tells the watch what a play command did: switched, refused, or failed to switch. */
     fun ack(code: Int): ByteArray = byteArrayOf(MAGIC_A, MAGIC_B, ACK, code.toByte())
 
@@ -360,6 +471,24 @@ internal object WatchProtocol {
                 } else {
                     null
                 }
+
+            OUTPUTS_REQ ->
+                when (message.size) {
+                    3 -> Command.Outputs
+                    4 -> Command.SelectOutput(message[3].u8())
+                    else -> null
+                }
+
+            CREDIT ->
+                if (message.size == 6) {
+                    Command.Credit(message[3].u8() or (message[4].u8() shl 8), message[5].u8())
+                } else {
+                    null
+                }
+
+            READY -> if (message.size == 3) Command.Ready else null
+            WATCH_VOLUME -> if (message.size == 4 && message[3].u8() <= 100) Command.WatchVolume(message[3].u8()) else null
+            STREAM_LEAVE -> if (message.size == 3) Command.StreamLeave else null
 
             SEARCH -> {
                 // `f len query`: the length has to match the frame exactly, and an empty query is not a search.

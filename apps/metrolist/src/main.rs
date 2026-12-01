@@ -10,6 +10,8 @@
 #![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
 
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod audio;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod model;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod screens;
@@ -22,6 +24,7 @@ fn main() {}
 
 #[cfg(any(target_os = "none", wp2_sim))]
 mod device {
+    use crate::audio;
     use crate::model::*;
     use crate::screens::{self, Kind, Screen};
     use cmf_wp2_app::lv::{Batch, Lv, ROOT};
@@ -107,6 +110,10 @@ mod device {
         on_page: bool,
         /// The `queue_version` the screen was last drawn from.
         queue_seen: u8,
+        /// The `output_version` the "Play on" page was last drawn from.
+        out_seen: u8,
+        /// The phone's stream to this watch, when the watch is the output.
+        aud: audio::Stream,
         /// The search screen's query, as typed on the app's own keyboard. Kept when the screen is left, so a second
         /// search starts from the last one.
         query: [u8; SEARCH_MAX],
@@ -166,6 +173,7 @@ mod device {
                 s.queue_count = 0;
                 s.volume = ROOT;
                 s.query = ROOT;
+                s.out_btn = ROOT;
                 s.key_count = 0;
             }
             let built = match kind {
@@ -176,6 +184,7 @@ mod device {
                 Kind::Browse => screens::browse(b, &mut flush, m),
                 Kind::List => screens::list(b, &mut flush, m),
                 Kind::Search => screens::search(b, &mut flush, query),
+                Kind::Devices => screens::devices(b, &mut flush, m),
             };
             if let Ok(next) = built {
                 *s = next;
@@ -188,6 +197,7 @@ mod device {
             self.last_now = self.m.now_version;
             self.last_colour = self.m.now.colour;
             self.root_seen = self.m.root_version;
+            self.out_seen = self.m.output_version;
             // The build wrote the title: remember it so the first refresh does not restart a marquee.
             let n = (self.m.now.tlen as usize).min(TITLE_MAX);
             self.title_seen = [0; TITLE_MAX];
@@ -307,6 +317,42 @@ mod device {
             self.send(&Model::queue_frame());
         }
 
+        /// Opens the "Play on" page and asks the phone where it can play: the phone's speaker, its earphones, a Cast
+        /// device, the watch itself.
+        fn enter_outputs(&mut self) {
+            self.go(Kind::Devices);
+            self.hello_now();
+            let frame = Model::outputs_frame();
+            self.send(&frame);
+        }
+
+        /// The streaming frames (`M1o`, `M1a`, `M1v`, `M1c`): the phone is using the watch as its speaker. True when
+        /// the message was one of them, so the model is not asked to parse it.
+        fn stream(&mut self, msg: &[u8]) -> bool {
+            match msg[2] {
+                STREAM_OPEN if msg.len() == 5 => {
+                    self.aud.open(self.api, msg[3], msg[4] != 0);
+                    true
+                }
+                STREAM_BLOCK if msg.len() > 5 => {
+                    let seq = u16::from_le_bytes([msg[3], msg[4]]);
+                    self.aud.block(self.api, seq, &msg[5..]);
+                    true
+                }
+                STREAM_VOLUME if msg.len() == 4 => {
+                    self.aud.set_volume(msg[3]);
+                    true
+                }
+                STREAM_STOP if msg.len() == 3 => {
+                    self.aud.stop(self.api);
+                    true
+                }
+                // The title and the host's exciter amount: the stream is tuned on the phone, the watch plays it.
+                STREAM_TITLE | STREAM_EXCITER => msg.len() > 3,
+                _ => false,
+            }
+        }
+
         fn enter_browse(&mut self) {
             self.back_to_list = false;
             self.go(Kind::Browse);
@@ -366,12 +412,19 @@ mod device {
 
         fn phone(&mut self, msg: &[u8]) {
             let now = self.now();
+            if msg.len() >= 3 && self.stream(msg) {
+                return;
+            }
             let was_connected = self.m.connected;
             let fx = self.m.apply(msg, now);
             if fx == Effect::default() {
                 return;
             }
             self.heard = true;
+            // Where the sound plays: the picker follows the phone's answer.
+            if fx.outputs && self.s.kind == Kind::Devices && self.m.output_version != self.out_seen {
+                self.go(Kind::Devices);
+            }
             if fx.ack {
                 // The play round trip finished: show what the phone did with the tap.
                 self.play_pending = None;
@@ -460,6 +513,11 @@ mod device {
         fn back(&mut self) -> bool {
             match self.s.kind {
                 Kind::Home => true,
+                // The picker's own Back only returns to the player.
+                Kind::Devices => {
+                    self.go(Kind::Controller);
+                    false
+                }
                 Kind::Controller => {
                     // A song tapped in a list returns there; the start screen is only the way back from its row.
                     // The watch's page has no start screen, so back there stays on the player.
@@ -522,7 +580,26 @@ mod device {
             if code != screens::CLICKED {
                 return;
             }
+            if self.s.kind == Kind::Controller && handle == self.s.out_btn.0 {
+                self.enter_outputs();
+                return;
+            }
+            if self.s.kind == Kind::Devices {
+                // Back only goes back; a row asks the phone for the sound on that device.
+                if handle == self.s.back_btn.0 {
+                    self.go(Kind::Controller);
+                } else if let Some(i) = screens::row_at(&self.s, handle) {
+                    let id = self.s.row_ids[i];
+                    if id != NONE {
+                        let frame = Model::select_output_frame(id);
+                        self.send(&frame);
+                    }
+                }
+                return;
+            }
             match self.s.kind {
+                // The picker is handled before this match: its rows and its Back button.
+                Kind::Devices => {}
                 Kind::Home => {
                     if handle == self.s.back_btn.0 {
                         // The start screen's arrow leaves the app.
@@ -685,6 +762,15 @@ mod device {
             if delta == 0 || !matches!(self.s.kind, Kind::Controller | Kind::Volume) {
                 return;
             }
+            if self.aud.is_open() {
+                // The watch is the output: the crown sets the stream's own level, and the phone applies it there.
+                let step = if delta > 0 { 5 } else { -5 };
+                let level = (i32::from(self.aud.volume()) + step).clamp(0, 100) as u8;
+                self.aud.set_volume(level);
+                let frame = Model::watch_volume_frame(level);
+                self.send(&frame);
+                return;
+            }
             self.apply_volume(self.vol_level as i32 + if delta > 0 { 1 } else { -1 });
         }
 
@@ -753,11 +839,33 @@ mod device {
                 }
             }
             self.roll_tick();
+            self.aud.tick(self.api, now);
+        }
+
+        /// Back on a stream: the pause closed the loader's speaker, so the phone has to open it again.
+        fn resume_stream(&mut self) {
+            if self.m.playing_on_watch() && !self.aud.is_open() {
+                self.hello_now();
+                let frame = Model::outputs_frame();
+                self.send(&frame);
+            }
+        }
+
+        /// The app is leaving: never leave the phone sending blocks to a speaker that is gone.
+        fn leaving(&mut self) {
+            if self.aud.is_open() {
+                let frame = Model::stream_leave_frame();
+                self.send(&frame);
+                self.aud.stop(self.api);
+            }
         }
 
         fn wait(&self) -> u32 {
             let now = self.now();
             let mut w = IDLE_MS;
+            if self.aud.is_open() {
+                w = w.min(audio::CREDIT_MS);
+            }
             if !self.heard && self.needs_phone() {
                 w = w.min((self.next_hello.wrapping_sub(now) as i32).max(0) as u32);
             }
@@ -822,6 +930,8 @@ mod device {
             last_back: 0,
             on_page: api.on_page(),
             queue_seen: 0,
+            out_seen: 0,
+            aud: audio::Stream::new(),
             query: [0; SEARCH_MAX],
             qlen: 0,
             vol_level: VOL_START,
@@ -845,6 +955,7 @@ mod device {
                 Some(e) if e.kind == BUTTON => {
                     // Back always walks the app's own screens; only a menu app may leave (a page never exits itself).
                     if app.back_pressed() && app.back() && !app.on_page {
+                        app.leaving();
                         return 0;
                     }
                 }
@@ -863,6 +974,7 @@ mod device {
                         return 0;
                     }
                     app.hello_now();
+                    app.resume_stream();
                     app.refresh();
                 }
                 Some(e) if e.kind == LV => {
