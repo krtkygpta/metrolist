@@ -29,6 +29,7 @@ import com.metrolist.android.watch.WatchNodeBook.Entry
 import com.metrolist.android.watch.WatchNodeBook.Kind
 import com.metrolist.shared.db.MusicDatabase
 import com.metrolist.shared.model.SongItem
+import com.metrolist.shared.settings.Settings
 import com.metrolist.shared.state.GlobalYouTubeRepository
 import com.metrolist.shared.state.SongLibraryState
 import kotlinx.coroutines.CancellationException
@@ -78,7 +79,16 @@ class WatchLinkService : Service() {
     private val outputs by lazy { WatchOutputs(this) }
 
     /** The phone's player into the watch's speaker, while the watch is the output. */
-    private val stream by lazy { WatchStream { frame -> channel?.send(frame) } }
+    private val stream by lazy { WatchStream({ frame -> channel?.send(frame) }, ::streamStopped) }
+
+    /** The stream ended without being asked to (a dead link): the phone's own sink was muted for it, so undo that. */
+    private fun streamStopped() {
+        val restore = mutedVolume ?: return
+        mutedVolume = null
+        scope.launch {
+            withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(restore) }
+        }
+    }
 
     /** The local volume the stream muted, put back when the watch stops being the output. */
     private var mutedVolume: Float? = null
@@ -444,9 +454,12 @@ class WatchLinkService : Service() {
 
     /** The watch's "Play on" page: what this phone can play on, and which one it uses now. */
     private suspend fun sendOutputs(link: WatchChannel) {
-        // The page is the only place that asks the cast manager to look around; a receiver found later shows up on
-        // the next answer, not on this one.
-        runCatching { player.startCastDiscovery() }
+        // Cast discovery puts mDNS and DLNA on the local network, which Android asks the user about (a plain watch
+        // tap must never raise that). Look around only when the app may already use the local network; a receiver
+        // found later shows up on the next answer, not on this one.
+        if (Settings.shared.castEnabled && AndroidDeviceConnect.canUseLocalNetwork(this)) {
+            runCatching { player.startCastDiscovery() }
+        }
         val rows = outputs.list(player.castDevices.value, stream.running)
         send(link, WatchProtocol.outputs(selectedOutput(rows), rows.map { it.toProtocol() }), "outputs")
     }

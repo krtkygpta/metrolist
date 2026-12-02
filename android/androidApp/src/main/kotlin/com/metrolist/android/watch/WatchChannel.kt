@@ -20,7 +20,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -55,6 +57,19 @@ internal class WatchChannel(
     private var op: CompletableDeferred<Int>? = null
     private var connectedOnce: CompletableDeferred<Boolean>? = null
     private val requestLock = Mutex()
+
+    /** App messages the stub may hold unanswered at once: a fifth is dropped, so the window stops at four. */
+    private val msgFlight = Semaphore(WINDOW)
+
+    /** The status of each app message the watch took, in the order the frames went out. */
+    private val msgStatus = Channel<Int>(Channel.UNLIMITED)
+
+    /** GATT takes one write at a time. Only the write is serialized: the wait for its answer is not. */
+    private val writeLock = Mutex()
+
+    /** Completes the write-with-response in flight, for a frame too big for a no-response write. */
+    @Volatile
+    private var writeDone: CompletableDeferred<Int>? = null
 
     private val callback =
         object : BluetoothGattCallback() {
@@ -94,6 +109,7 @@ internal class WatchChannel(
                 status: Int,
             ) {
                 op?.complete(status)
+                writeDone?.complete(status)
             }
 
             override fun onDescriptorWrite(
@@ -125,6 +141,11 @@ internal class WatchChannel(
                                     return@forEach
                                 }
                                 events.trySend(data)
+                            } else if (packet.c1 == 0xFFFF && packet.c2 == (FirmwareChannel.MSG or 0xA000) && k != null) {
+                                // The status of an app message. A stream has four frames in flight, so these cannot go
+                                // through the one-request-at-a-time path: hand them to whoever asked, in frame order.
+                                val plain = FirmwareChannel.open(k, packet.body)
+                                if (plain != null && plain.isNotEmpty()) msgStatus.trySend(plain[0].toInt() and 255)
                             } else {
                                 replies.trySend(packet)
                             }
@@ -270,19 +291,78 @@ internal class WatchChannel(
     /** The negotiated MTU; the installer needs room for a sealed 128-byte DATA frame. */
     fun mtuBytes(): Int = mtu
 
-    /** One message to the running watch app; the firmware status code, or -1 on timeout. */
+    /**
+     * One message to the running watch app; the firmware status code, or -1 when the link could not take it.
+     *
+     * Up to [WINDOW] messages may be unanswered at once, so a stream runs at the link's speed instead of one frame per
+     * round trip: stop-and-wait carried 0.68x of what the watch plays (`docs/speaker-tuning.md`). A frame the stub
+     * refused (FULL, PAUSED) goes again with a backoff; a wait with no answer is the same as a lost frame, and the
+     * caller's `seq` decides what that costs. Nothing here throws for a link problem: the caller streams audio and
+     * cannot do anything with an exception.
+     */
     suspend fun send(data: ByteArray): Int {
         require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
         var pause = 20L
-        repeat(6) {
-            val reply = request(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data) ?: return -1
-            val status = reply.firstOrNull()?.toInt()?.and(255) ?: return -1
-            if (status != FirmwareChannel.STATUS_FULL && status != STATUS_PAUSED) return status
-            delay(pause)
-            pause = (pause * 2).coerceAtMost(400)
+        var status = -1
+        repeat(ATTEMPTS) { attempt ->
+            status = frame(data)
+            if (status >= 0 && status != FirmwareChannel.STATUS_FULL && status != STATUS_PAUSED) return status
+            if (attempt < ATTEMPTS - 1) {
+                delay(pause)
+                pause = (pause * 2).coerceAtMost(400)
+            }
         }
-        return FirmwareChannel.STATUS_FULL
+        return status
     }
+
+    /** One `MSG` frame and the status the stub answered it with. */
+    private suspend fun frame(data: ByteArray): Int =
+        msgFlight.withPermit {
+            val k = key ?: return@withPermit -1
+            val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
+            if (!writeFrame(sealed)) return@withPermit -1
+            withTimeoutOrNull(MSG_REPLY_MS) { msgStatus.receive() } ?: -1
+        }
+
+    /**
+     * One sealed frame on the command characteristic, returning as soon as the stack has it when that needs no
+     * response - the app's own reply is the real acknowledgement - so four frames can be away at once.
+     */
+    private suspend fun writeFrame(bytes: ByteArray): Boolean =
+        writeLock.withLock {
+            val g = gatt ?: return@withLock false
+            val c = characteristic(CMD_W) ?: return@withLock false
+            val type =
+                if (bytes.size <= mtu - 3) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
+            val done = CompletableDeferred<Int>()
+            val acked = type == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            writeDone = if (acked) done else null
+            val started =
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        g.writeCharacteristic(c, bytes, type) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        c.writeType = type
+                        @Suppress("DEPRECATION")
+                        c.value = bytes
+                        @Suppress("DEPRECATION")
+                        g.writeCharacteristic(c)
+                    }
+                }.getOrDefault(false)
+            if (!started) {
+                writeDone = null
+                return@withLock false
+            }
+            if (!acked) return@withLock true
+            val status = withTimeoutOrNull(6000) { done.await() }
+            writeDone = null
+            status == BluetoothGatt.GATT_SUCCESS
+        }
 
     fun close() {
         connected = false
@@ -300,6 +380,15 @@ internal class WatchChannel(
 
     companion object {
         const val STATUS_PAUSED = 9
+
+        /** App messages in flight: the stub keeps four unanswered and drops a fifth. */
+        private const val WINDOW = 4
+
+        /** How long one message's status may take before the frame counts as lost: the watch answers in an interval. */
+        private const val MSG_REPLY_MS = 600L
+
+        /** Tries at one frame before it is given up on. */
+        private const val ATTEMPTS = 4
 
         private const val TAG = "MetrolistWatch"
 
