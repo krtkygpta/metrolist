@@ -106,6 +106,9 @@ const fn lowpass() -> [Biquad; 2] {
 struct Ring {
     /// The block that plays next.
     next: u16,
+    /// The buffer slot `next` sits in. The blocks' bytes rotate with the head, so `RING_BUF[0]` is only the head
+    /// while nothing has played yet.
+    head: usize,
     /// Bit `i` set: slot `i` holds block `next + i`.
     present: u32,
     /// One past the highest slot in use.
@@ -114,7 +117,12 @@ struct Ring {
 
 impl Ring {
     const fn new() -> Ring {
-        Ring { next: 0, present: 0, high: 0 }
+        Ring { next: 0, head: 0, present: 0, high: 0 }
+    }
+
+    /// The buffer slot that holds logical slot `slot`: the data moves on with `next`, the bits do not.
+    fn at(&self, slot: usize) -> usize {
+        (self.head + slot) % RING
     }
 
     fn reset(&mut self) {
@@ -182,6 +190,7 @@ impl Ring {
     fn shift(&mut self) {
         self.present = (self.present >> 1) & ((1 << RING) - 1);
         self.next = self.next.wrapping_add(1);
+        self.head = (self.head + 1) % RING;
         self.high = self.high.saturating_sub(1);
     }
 
@@ -280,11 +289,12 @@ impl Stream {
             return;
         }
         if let Some(slot) = self.ring.slot(seq) {
+            let at = self.ring.at(slot);
             let len = block.len().min(MAX_BLOCK);
             let buf = unsafe { &mut *core::ptr::addr_of_mut!(RING_BUF) };
-            buf[slot][..len].copy_from_slice(&block[..len]);
+            buf[at][..len].copy_from_slice(&block[..len]);
             let lens = unsafe { &mut *core::ptr::addr_of_mut!(RING_LEN) };
-            lens[slot] = len as u8;
+            lens[at] = len as u8;
             self.ring.put(slot);
         }
         self.drain(api);
@@ -340,8 +350,9 @@ impl Stream {
 
     /// Decodes the head block and hands it to the loader.
     fn play_head(&mut self, api: &Api) {
-        let len = unsafe { *core::ptr::addr_of!(RING_LEN) }[0] as usize;
-        let block = unsafe { &*core::ptr::addr_of!(RING_BUF) }[0];
+        let at = self.ring.at(0);
+        let len = unsafe { *core::ptr::addr_of!(RING_LEN) }[at] as usize;
+        let block = unsafe { &*core::ptr::addr_of!(RING_BUF) }[at];
         let decoded = decode_into(&block[..len.min(MAX_BLOCK)]);
         self.ring.advance();
         if decoded == 0 {
@@ -387,25 +398,31 @@ impl Stream {
         o
     }
 
-    /// The 16 kHz path: filter in place, no rate change.
+    /// The 8 kHz path: no rate change, and no filter either - the phone already limits the band to 3.4 kHz, so the
+    /// only shaping left is the volume. A low-pass here would only take the top octave off the sound.
     fn copy(&mut self, n: usize) -> usize {
         let samples = unsafe { &*core::ptr::addr_of!(SAMPLES) };
         let out = unsafe { &mut *core::ptr::addr_of_mut!(OUT) };
         let n = n.min(OUT_SAMPLES);
         for i in 0..n {
-            out[i] = self.shape(i32::from(samples[i])) as i16;
+            out[i] = self.level(i32::from(samples[i])) as i16;
         }
         n
     }
 
-    /// The low-pass and the volume, one sample at a time.
+    /// The low-pass and the volume, one sample at a time: the 16 kHz path, where the interpolation's images have to go.
     fn shape(&mut self, s: i32) -> i32 {
         let y = self.filter[0].run(s);
         let y = self.filter[1].run(y);
+        self.level(y)
+    }
+
+    /// The volume alone, one sample at a time.
+    fn level(&mut self, s: i32) -> i32 {
         // Volume squared, Q15: 100 % is unity, 50 % is a quarter of it, and the crown's steps sound even.
         let v = i32::from(self.vol);
         let gain = v * v * 32768 / 10000;
-        (y * gain) >> 15
+        (s * gain) >> 15
     }
 
     /// Hands `n` samples (in `OUT`) to the loader, PCM in a static because the stack is not in the app block.
@@ -591,6 +608,26 @@ mod tests {
         // Past the ring's end, or behind it, is not a home.
         assert_eq!(r.slot(r.next.wrapping_add(RING as u16)), None);
         assert_eq!(r.slot(r.next.wrapping_sub(1)), None);
+    }
+
+    #[test]
+    fn the_ring_buffer_rotates_with_the_block_that_plays_next() {
+        let mut r = Ring::new();
+        for i in 0..3u16 {
+            let slot = r.slot(i).unwrap();
+            assert_eq!(r.at(slot), i as usize);
+            r.put(slot);
+        }
+        r.advance();
+        // Block 1 is next and its bytes are in physical slot 1: reading slot 0 would play block 0 again, forever.
+        assert_eq!(r.at(0), 1);
+        r.advance();
+        assert_eq!(r.at(0), 2);
+        // The head wraps round the buffer instead of walking off its end.
+        for _ in 0..(RING - 2) {
+            r.shift();
+        }
+        assert_eq!(r.at(0), 0);
     }
 
     #[test]

@@ -409,6 +409,10 @@ class ExoPlaybackPlayer(
     private val eventLogger = EventLogger(MUSIC_VIDEO_TAG)
     private val forwardedPlayerListeners = linkedSetOf<Player.Listener>()
     private var preferredAudioDevice: AudioDeviceInfo? = null
+
+    /** The device the AudioTrack really routes to now, as the output diagnostics report it; null until one is seen. */
+    @Volatile
+    private var routedAudioDeviceId: Int? = null
     private var offloadFailed = false
     private val offloadSleepStallTracker = OffloadSleepStallTracker()
     private val progressWatchdog = PlaybackProgressWatchdog()
@@ -439,6 +443,7 @@ class ExoPlaybackPlayer(
                     }
                 },
                 onOutputSignal = { signal ->
+                    if (signal.routeId != null) routedAudioDeviceId = signal.routeId
                     scope.launch {
                         if (createdPlayer === exo) {
                             val initialRoute = !routeObserved
@@ -1518,7 +1523,23 @@ class ExoPlaybackPlayer(
         exo.setPreferredAudioDevice(preferredAudioDevice)
         nextPlayer?.setPreferredAudioDevice(preferredAudioDevice)
         applyAudioPreferences()
+        val wanted = preferredAudioDevice ?: return
+        // Media3 hands the preferred device to the AudioTrack in use, but a sink that is being rebuilt at that moment
+        // keeps the old one. Re-assert it once, and say where the track really went, so a picker that did not move is
+        // visible in the log instead of only in the room.
+        scope.launch {
+            delay(500)
+            if (preferredAudioDevice?.id != wanted.id || routedAudioDeviceId == wanted.id) return@launch
+            exo.setPreferredAudioDevice(wanted)
+            nextPlayer?.setPreferredAudioDevice(wanted)
+            recordPlaybackState(
+                "Android preferred output re-applied.",
+                mapOf("wantedDeviceId" to wanted.id.toString(), "routedDeviceId" to routedAudioDeviceId.toString()),
+            )
+        }
     }
+
+    override fun outputDeviceId(): Int? = routedAudioDeviceId ?: preferredAudioDevice?.id
 
     override fun getAudioSessionId() = exo.audioSessionId
 

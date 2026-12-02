@@ -206,16 +206,14 @@ internal class WatchOutputs(
         return rows.take(WatchProtocol.MAX_OUTPUTS)
     }
 
-    /** Which id the sound is on now, as far as the phone can tell. */
-    fun selected(
-        castConnected: Boolean,
-        watching: Boolean,
-    ): Int? =
-        when {
-            watching -> ID_WATCH
-            castConnected -> null
-            else -> ID_PHONE
-        }
+    /**
+     * The row the AudioTrack really plays on: `deviceId` is the routed device the player reports, so picking the
+     * earphones fills the earphones' row instead of falling back to "This phone".
+     */
+    fun idFor(
+        rows: List<WatchOutput>,
+        deviceId: Int?,
+    ): Int? = rows.firstOrNull { it.kind == WatchProtocol.OUT_EARPHONES && it.device?.id == deviceId }?.id
 
     /** True when the phone has earphones for the watch to offer. */
     fun hasEarphones(): Boolean = audioDevices().isNotEmpty()
@@ -234,7 +232,9 @@ internal class WatchOutputs(
             .sortedBy { it.id }
 
     private fun deviceName(device: AudioDeviceInfo): String {
-        val name = device.productName?.toString()?.trim().orEmpty()
+        // A Bluetooth name needs BLUETOOTH_CONNECT: without it the getter throws, and one row without a name must not
+        // cost the watch the whole list.
+        val name = runCatching { device.productName?.toString()?.trim().orEmpty() }.getOrNull().orEmpty()
         if (name.isNotEmpty()) return name
         return when (device.type) {
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth"

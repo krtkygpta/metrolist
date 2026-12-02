@@ -202,6 +202,9 @@ interface AndroidPlaybackPlayer {
 
     fun setPreferredDevice(device: Any?)
 
+    /** The device the player's audio really goes to now, as the platform routes it; null when it is not known. */
+    fun outputDeviceId(): Int?
+
     fun getAudioSessionId(): Int
 
     fun getRealtimePositionMs(): Long

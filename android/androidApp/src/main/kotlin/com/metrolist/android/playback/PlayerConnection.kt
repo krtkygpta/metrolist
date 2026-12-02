@@ -1681,6 +1681,9 @@ class PlayerConnection(
     }
 
     /** Sends the player's audio to one output device, or back to the platform's choice when `null`. */
+    /** The device the player's audio really routes to: what the watch's "Play on" page fills in. */
+    fun outputDeviceId(): Int? = musicService?.player?.outputDeviceId()
+
     fun setOutputDeviceFromRemote(device: Any?) {
         musicService?.player?.setPreferredDevice(device)
     }

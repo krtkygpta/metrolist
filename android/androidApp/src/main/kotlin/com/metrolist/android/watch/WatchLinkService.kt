@@ -495,7 +495,8 @@ class WatchLinkService : Service() {
             rows.firstOrNull { it.kind == WatchProtocol.OUT_CAST && it.name == name }?.let { return it.id }
             return null
         }
-        return WatchOutputs.ID_PHONE
+        // The earphones the AudioTrack really plays on: the filled row is the truth, never "This phone" by default.
+        return outputs.idFor(rows, player.outputDeviceId()) ?: WatchOutputs.ID_PHONE
     }
 
     /** Moves the sound to `id`, then tells the watch what is in use: never an optimistic value. */
@@ -528,6 +529,18 @@ class WatchLinkService : Service() {
             }
         }
         sendOutputs(link)
+        // The AudioTrack names its routed device a moment after it is asked to move, so the answer above can still be
+        // the old row. The phone's own outputs are told again once the route has settled, and the result is logged:
+        // that line is what says whether the sound really moved.
+        if (picked.kind != WatchProtocol.OUT_WATCH) {
+            scope.launch {
+                delay(ROUTE_SETTLE_MS)
+                val settled = outputs.list(player.castDevices.value, stream.running)
+                val at = outputs.idFor(settled, player.outputDeviceId())
+                sendOutputs(link)
+                Log.i(TAG, "output $id settled on ${at ?: WatchOutputs.ID_PHONE} (device ${player.outputDeviceId()})")
+            }
+        }
     }
 
     /** Puts the phone's own audio on one device: its speaker, or the headset the row means. */
@@ -1026,6 +1039,9 @@ class WatchLinkService : Service() {
 
         /** The shortest gap between two now-playing frames while the watch plays the stream. */
         private const val NOW_MS = 3_000L
+
+        /** How long the AudioTrack has to report the device it moved to before the watch is told which row is in use. */
+        private const val ROUTE_SETTLE_MS = 600L
         private const val CHANNEL_ID = "metrolist_watch_link"
         private const val NOTIFICATION_ID = 0x77A7
         private const val NOTIFICATION_TITLE = "Metrolist watch link"
