@@ -20,13 +20,15 @@ import kotlinx.coroutines.launch
 /**
  * Streams the phone's own player to the watch's speaker.
  *
- * The phone stays the source: [WatchAudioTap] copies the player's PCM, this turns it into 10.67 kHz IMA ADPCM with the
+ * The phone stays the source: [WatchAudioTap] copies the player's PCM, this turns it into 8 kHz IMA ADPCM with the
  * tuning the SDK measured on a real watch, and sends it one block per credit the watch reports (`M1F next room`). The
- * watch's 6 KiB queue is the buffer, so the stream follows the watch's DAC clock rather than the link's speed.
+ * watch's reorder ring plus its loader's 6 KiB queue is the buffer, so the stream follows the watch's DAC clock rather
+ * than the link's speed.
  *
  * Blocks go out in the order they are made, and four frames stay unanswered at once (the stub drops a fifth).
- * [WatchChannel] writes them in submission order, so a block cannot reach the watch ahead of the one before it; a
- * block that arrives out of order is discarded as already played, which is one 22 ms hole per scrambled frame.
+ * [WatchChannel] writes them in submission order. The watch stores each block under its `seq` and plays them in that
+ * order, so a frame that still arrives late is not a hole any more - and the credit counts the ring's free slots, not
+ * the loader's, so about 800 ms of sound stands between this loop and the speaker.
  */
 internal class WatchStream(
     /** Hands one frame to the link in call order; false when the link cannot take it this pass. */
@@ -53,7 +55,10 @@ internal class WatchStream(
     @Volatile
     private var stopping = false
 
-    /** 0..=1, from the watch's crown. */
+    /**
+     * 0..=1, from the watch's crown. The watch applies it to its own samples (squared, so its steps sound even);
+     * scaling here as well would square the level twice and make the last half of the crown's travel nearly silent.
+     */
     @Volatile
     var volume: Float = 1f
 
@@ -83,9 +88,9 @@ internal class WatchStream(
     }
 
     /**
-     * `M1F next room`: the watch has taken blocks up to `next` and fits `room` more. `next` is its u16, unwrapped
-     * against what has already gone out - including the few frames still in flight, which is why it may be a little
-     * behind and never a lot.
+     * `M1F next room`: the watch plays block `next` next and has `room` free slots behind it in its ring. `next` is
+     * its u16, unwrapped against what has already gone out: it is behind by however much the watch's ring holds, so
+     * it is a credit for `next + room`, never a rewind.
      */
     fun credit(
         next: Int,
@@ -94,10 +99,11 @@ internal class WatchStream(
         // A speaker nobody asked for (the phone moved the sound elsewhere): its credit is not an invitation.
         if (!armed) return
         val base = sent
-        // Signed, so a `next` a couple of blocks behind the frames in flight is still this stream's.
+        // Signed, so a `next` a ring's worth of blocks behind the frames in flight is still this stream's.
         val ahead = ((next - base + 0x8000) and 0xFFFF) - 0x8000
-        // Far behind is a stale u16 from before a restart: it cannot ask for a rewind.
-        if (ahead < -WINDOW - 1) return
+        // Outside the ring plus the frames in flight is a stale u16 from before a restart: it cannot ask for a
+        // rewind, and it cannot ask for a burst of a thousand blocks either.
+        if (ahead < -AHEAD || ahead > AHEAD) return
         val limit = base + ahead + room
         if (limit > allowed) allowed = limit
         // A loop that stopped on its own carries on where the watch is, not from block 0.
@@ -149,7 +155,7 @@ internal class WatchStream(
         var tailCount = 0
         // A block the link would not take this pass; it keeps its place at the head of the queue.
         var pending: ByteArray? = null
-        send(WatchProtocol.audioOpen(WatchAudioCodec.PLAY_RATE / 1000, upsample = true))
+        send(WatchProtocol.audioOpen(WatchAudioCodec.LINK_KHZ, upsample = false))
         while (isActive && !stopping) {
             val tapRate = WatchAudioTap.sampleRate
             val tapChannels = WatchAudioTap.channels
@@ -168,8 +174,7 @@ internal class WatchStream(
                     val kept = produced.coerceAtMost(tail.size - tailCount)
                     if (kept < produced) Log.w(TAG, "watch stream dropped ${produced - kept} samples")
                     for (i in 0 until kept) {
-                        val scaled = (mono[i] * volume).toInt().coerceIn(-32768, 32767)
-                        tail[tailCount++] = scaled.toShort()
+                        tail[tailCount++] = mono[i]
                     }
                     while (tailCount >= WatchAudioCodec.BLOCK_SAMPLES) {
                         val block = WatchAudioCodec.block(codec, tail, WatchAudioCodec.BLOCK_SAMPLES)
@@ -225,6 +230,12 @@ internal class WatchStream(
 
         /** App messages in flight: the stub keeps four unanswered and drops a fifth (see [WatchChannel]). */
         const val WINDOW = 4
+
+        /** Blocks the watch holds for reordering: its ring is 16, on top of the frames in flight (480 ms of sound). */
+        const val RING = 16
+
+        /** How far the watch's `next` may sit from what has gone out and still be this stream's. */
+        const val AHEAD = RING + WINDOW
 
         /** How often the loop looks at the tap and the credits. */
         const val STEP_MS = 8L

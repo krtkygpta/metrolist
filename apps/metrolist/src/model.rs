@@ -38,9 +38,9 @@
 //! Names: a list title is at most 20 bytes, a category name 20, a track title 34, an artist 20. A two-item `I` frame
 //! stays under 128 bytes with those limits, which is why the phone clips them.
 //!
-//! The volume is not a frame: the watch steps the phone's own media volume with the loader's media keys
-//! (`Api::media_key`), so it needs no link of this app's own. The `vol` byte of `S` is the phone's player gain, which
-//! the watch reads no longer.
+//! The volume is `v percent` in both directions: the watch sets the phone's player volume with it (`v`), and the phone
+//! tells the watch its level back in the `vol` byte of `S`. The loader's media keys are not used: they read the stock
+//! phone media link, which a fork with its own player does not have (`-19`, "No phone media").
 
 pub const MAGIC: [u8; 2] = *b"M1";
 pub const MSG_MAX: usize = 128;
@@ -148,6 +148,8 @@ pub struct Now {
     pub playing: bool,
     /// 0..=100.
     pub pos: u8,
+    /// The phone's volume, 0..=100: the volume screen's slider starts here, and the crown moves it.
+    pub vol: u8,
     pub tlen: u8,
     pub title: [u8; TITLE_MAX],
     pub alen: u8,
@@ -161,6 +163,7 @@ impl Now {
         has: false,
         playing: false,
         pos: 0,
+        vol: 0,
         tlen: 0,
         title: [0; TITLE_MAX],
         alen: 0,
@@ -475,6 +478,12 @@ impl Model {
         [b'M', b'1', WATCH_VOLUME, level.min(100)]
     }
 
+    /// The phone's player volume, 0..=100: the volume screen's slider, and the crown when the watch is not the
+    /// speaker. The phone sets its own player's level, so this works on a phone that has no stock media link.
+    pub fn volume_frame(percent: u8) -> [u8; 4] {
+        [b'M', b'1', STREAM_VOLUME, percent.min(100)]
+    }
+
     /// The app is leaving: the phone stops sending blocks to a speaker that is gone.
     pub fn stream_leave_frame() -> [u8; 3] {
         [b'M', b'1', STREAM_LEAVE]
@@ -546,6 +555,7 @@ impl Model {
             has: flags & NOW_HAS_TRACK != 0,
             playing: flags & NOW_PLAYING != 0,
             pos: msg[4],
+            vol: msg[5],
             tlen,
             title,
             alen,

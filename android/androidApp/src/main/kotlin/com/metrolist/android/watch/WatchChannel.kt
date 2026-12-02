@@ -26,11 +26,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * One GATT client on the already bonded watch, next to Nothing X on the same link.
@@ -63,8 +63,8 @@ internal class WatchChannel(
     private var connectedOnce: CompletableDeferred<Boolean>? = null
     private val requestLock = Mutex()
 
-    /** App messages the stub may hold unanswered at once: a fifth is dropped, so the window stops at four. */
-    private val msgFlight = Semaphore(WINDOW)
+    /** Frames on the wire unanswered: the stub keeps four and drops a fifth. */
+    private val inFlight = AtomicInteger(0)
 
     /** The status of each app message the watch took, in the order the frames went out. */
     private val msgStatus = Channel<Int>(Channel.UNLIMITED)
@@ -73,7 +73,7 @@ internal class WatchChannel(
     private val outbox = Channel<Outgoing>(OUTBOX)
 
     /** The frames the watch has not answered yet, oldest first: its statuses come back in this order. */
-    private val waiters = ArrayDeque<CompletableDeferred<Int>>()
+    private val waiters = ArrayDeque<Outgoing>()
 
     /** GATT takes one write at a time. Only the write is serialized: the wait for its answer is not. */
     private val writeLock = Mutex()
@@ -91,7 +91,15 @@ internal class WatchChannel(
     private class Outgoing(
         val sealed: ByteArray,
         val done: CompletableDeferred<Int>,
-    )
+        /** The stream's frames go again when the stub refused one; a request/reply exchange is retried by its caller. */
+        val retry: Boolean,
+    ) {
+        /** When this frame went out: a status that never comes must not hold the window shut for good. */
+        var at: Long = 0L
+
+        /** How many refusals it has come back from. */
+        var tries: Int = 0
+    }
 
     private val callback =
         object : BluetoothGattCallback() {
@@ -348,7 +356,7 @@ internal class WatchChannel(
         val k = key ?: return false
         if (!connected) return false
         val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
-        return outbox.trySend(Outgoing(sealed, CompletableDeferred())).isSuccess
+        return outbox.trySend(Outgoing(sealed, CompletableDeferred(), retry = true)).isSuccess
     }
 
     /** One `MSG` frame on the wire, and the status the stub answered it with. */
@@ -357,7 +365,7 @@ internal class WatchChannel(
         val k = key ?: return -1
         val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
         val done = CompletableDeferred<Int>()
-        if (!outbox.trySend(Outgoing(sealed, done)).isSuccess) return -1
+        if (!outbox.trySend(Outgoing(sealed, done, retry = false)).isSuccess) return -1
         return withTimeoutOrNull(MSG_REPLY_MS) { done.await() } ?: -1
     }
 
@@ -367,21 +375,52 @@ internal class WatchChannel(
      */
     private suspend fun pump() {
         for (out in outbox) {
-            msgFlight.acquire()
+            while (!takeFlight()) delay(2)
             if (!writeFrame(out.sealed, out)) {
                 out.done.complete(-1)
-                msgFlight.release()
+                releaseFlight()
             }
         }
+    }
+
+    /** One of the [WINDOW] places, or false while they are all taken. */
+    private fun takeFlight(): Boolean {
+        if (inFlight.get() < WINDOW) {
+            inFlight.incrementAndGet()
+            return true
+        }
+        // The stub drops a frame whose inbox was busy without answering it, and that frame would hold its place
+        // for good: four of those and the stream would stop sending. After [FLIGHT_MS] with no answer the window
+        // is given back and the link carries on; the stream numbers its blocks, so the watch sorts out the rest.
+        val oldest = synchronized(waiters) { waiters.firstOrNull() } ?: return false
+        if (System.nanoTime() - oldest.at < FLIGHT_NS) return false
+        synchronized(waiters) {
+            while (true) (waiters.removeFirstOrNull() ?: break).done.complete(-1)
+        }
+        inFlight.set(0)
+        Log.w(TAG, "no answer for ${FLIGHT_MS}ms: the app window is given back")
+        return false
+    }
+
+    private fun releaseFlight() {
+        inFlight.decrementAndGet()
     }
 
     /** Gives each status to the oldest unanswered frame, which is the one the stub answered. */
     private suspend fun demux() {
         for (status in msgStatus) {
-            val done = synchronized(waiters) { waiters.removeFirstOrNull() }
-            if (done == null) continue
-            done.complete(status)
-            msgFlight.release()
+            val out = synchronized(waiters) { waiters.removeFirstOrNull() } ?: continue
+            out.done.complete(status)
+            releaseFlight()
+            // FULL and PAUSED are answers the stub gives without taking the message: the frame goes again, behind
+            // the ones already waiting. The watch's ring keeps the block when it still has room for it.
+            if (out.retry &&
+                (status == FirmwareChannel.STATUS_FULL || status == STATUS_PAUSED) &&
+                out.tries < REFUSALS
+            ) {
+                out.tries++
+                outbox.trySend(out)
+            }
         }
     }
 
@@ -406,7 +445,8 @@ internal class WatchChannel(
             val acked = type == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             writeDone = if (acked) done else null
             // Registered under the write lock, so the queue order is the order the frames go on the wire.
-            synchronized(waiters) { waiters.addLast(out.done) }
+            out.at = System.nanoTime()
+            synchronized(waiters) { waiters.addLast(out) }
             val started =
                 runCatching {
                     if (Build.VERSION.SDK_INT >= 33) {
@@ -421,7 +461,7 @@ internal class WatchChannel(
                     }
                 }.getOrDefault(false)
             if (!started) {
-                synchronized(waiters) { waiters.remove(out.done) }
+                synchronized(waiters) { waiters.remove(out) }
                 writeDone = null
                 return@withLock false
             }
@@ -442,8 +482,9 @@ internal class WatchChannel(
         linkScope.cancel()
         // Nobody is waiting for these any more: a caller that still is gets -1 instead of its timeout.
         synchronized(waiters) {
-            while (true) (waiters.removeFirstOrNull() ?: break).complete(-1)
+            while (true) (waiters.removeFirstOrNull() ?: break).done.complete(-1)
         }
+        inFlight.set(0)
         outbox.close()
         msgStatus.close()
         gatt?.let {
@@ -464,6 +505,14 @@ internal class WatchChannel(
 
         /** Messages the caller may have handed over and the link has not written yet. */
         private const val OUTBOX = 16
+
+        /** How long a frame may go unanswered before the window is given back: the watch answers in an interval. */
+        private const val FLIGHT_MS = 700L
+
+        private const val FLIGHT_NS = FLIGHT_MS * 1_000_000
+
+        /** Times a frame the stub refused goes again before it is given up on. */
+        private const val REFUSALS = 2
 
         /** How long one message's status may take before the frame counts as lost: the watch answers in an interval. */
         private const val MSG_REPLY_MS = 600L

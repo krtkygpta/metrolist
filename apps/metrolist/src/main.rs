@@ -29,7 +29,7 @@ mod device {
     use crate::screens::{self, Kind, Screen};
     use cmf_wp2_app::lv::{Batch, Lv, ROOT};
     use cmf_wp2_app::{
-        Api, BUTTON, CROWN, LV, MEDIA_VOLUME_DOWN, MEDIA_VOLUME_UP, MESSAGE, MSG_MAX, PAUSE, RESUME,
+        Api, BUTTON, CROWN, LV, MESSAGE, MSG_MAX, PAUSE, RESUME,
     };
 
     cmf_wp2_app::entry!(main);
@@ -118,8 +118,8 @@ mod device {
         /// search starts from the last one.
         query: [u8; SEARCH_MAX],
         qlen: u8,
-        /// The volume screen's own track (0..=VOL_STEPS): the loader offers the phone's volume keys, not its level, so
-        /// this is what the slider shows and every step of it is one press of a key.
+        /// The volume screen's own track (0..=VOL_STEPS): fifteen steps of the phone's own volume, which the watch
+        /// sets with `M1v` and reads back from the `S` frame.
         vol_level: u8,
         /// The widget card's last written value, so a NAND write happens only when the track really changed.
         widget_value: [u8; WIDGET_VALUE],
@@ -571,7 +571,8 @@ mod device {
 
         fn tap(&mut self, handle: u16, code: i16, value: i16) {
             if code == screens::VALUE_CHANGED {
-                // The volume screen's slider: the phone's volume keys only, so each step it moved is one press.
+                // The volume screen's slider: each step is one percent of the phone's own volume, over the app
+                // channel (the loader's media keys need a stock phone media link this fork does not have).
                 if self.s.kind == Kind::Volume && handle == self.s.volume.0 {
                     self.apply_volume(value as i32);
                 }
@@ -658,7 +659,10 @@ mod device {
                     } else if handle == self.s.next.0 {
                         self.send(&Model::transport_frame(CMD_NEXT));
                     } else if handle == self.s.vol.0 {
-                        // The volume is its own screen: a capsule that follows and sets the phone's volume.
+                        // The volume is its own screen: a capsule that follows and sets the phone's volume. Its slider
+                        // starts where the phone really is (`S`'s volume byte).
+                        self.vol_level =
+                            (i32::from(self.m.now.vol) * screens::VOL_STEPS / 100).min(screens::VOL_STEPS) as u8;
                         self.go(Kind::Volume);
                     } else if handle == self.s.queue_btn.0 {
                         self.enter_queue();
@@ -717,61 +721,50 @@ mod device {
 
         // ---- the phone's volume ----
 
-        /// Moves the phone's own media volume to step `level` of the app's track, as the stock volume popup does
-        /// (`MEDIA_KEY` 5 and 6): the phone applies it to its system volume, so this is the volume the user hears, not a
-        /// gain inside the music app. Only the steps that reach the phone are kept, so a slider dragged while the phone
-        /// refuses it snaps back to where the volume really is, and the screen says why.
+        /// Moves the phone's player volume to step `level` of the app's track. The frame is the fork's own (`M1v`):
+        /// the phone applies it to its player, which is what the user hears. The loader's media keys are only for the
+        /// stock phone media link, which this phone does not have (`-19`, "No phone media").
         fn apply_volume(&mut self, level: i32) {
             let target = level.clamp(0, screens::VOL_STEPS) as u8;
-            let mut at = self.vol_level;
-            let mut rc = 0;
-            while at < target {
-                rc = self.api.media_key(MEDIA_VOLUME_UP);
-                if rc < 0 {
-                    break;
-                }
-                at += 1;
-            }
-            while at > target {
-                rc = self.api.media_key(MEDIA_VOLUME_DOWN);
-                if rc < 0 {
-                    break;
-                }
-                at -= 1;
-            }
-            self.vol_level = at;
+            self.vol_level = target;
+            let percent = (i32::from(target) * 100 / screens::VOL_STEPS) as u8;
+            let frame = if self.aud.is_open() {
+                // The watch is the speaker: the stream's own level, applied where the samples are made.
+                self.aud.set_volume(percent);
+                Model::watch_volume_frame(percent)
+            } else {
+                Model::volume_frame(percent)
+            };
+            self.send(&frame);
             if self.s.kind != Kind::Volume {
                 return;
             }
-            let text = if rc < 0 {
-                match rc {
-                    -19 => "No phone media",
-                    -22 => "Needs a newer loader",
-                    _ => "Volume refused",
-                }
-            } else {
-                screens::VOL_MSG
-            };
             let s = self.s;
-            let _ = screens::show_volume(&mut self.b, &s, at, text);
+            let _ = screens::show_volume(&mut self.b, &s, self.vol_level, screens::VOL_MSG);
             let _ = self.b.submit(&self.lv);
         }
 
-        /// The crown steps the phone's volume on the player and on the volume screen, one step per detent.
+        /// The crown steps the volume on the player and on the volume screen, one step per detent.
         fn crown(&mut self, delta: i16) {
             if delta == 0 || !matches!(self.s.kind, Kind::Controller | Kind::Volume) {
                 return;
             }
             if self.aud.is_open() {
-                // The watch is the output: the crown sets the stream's own level, and the phone applies it there.
+                // The watch is the output: the crown sets the stream's own level, in steps of five percent.
                 let step = if delta > 0 { 5 } else { -5 };
                 let level = (i32::from(self.aud.volume()) + step).clamp(0, 100) as u8;
                 self.aud.set_volume(level);
+                self.vol_level = (i32::from(level) * screens::VOL_STEPS / 100).min(screens::VOL_STEPS) as u8;
                 let frame = Model::watch_volume_frame(level);
                 self.send(&frame);
+                if self.s.kind == Kind::Volume {
+                    let s = self.s;
+                    let _ = screens::show_volume(&mut self.b, &s, self.vol_level, screens::VOL_MSG);
+                    let _ = self.b.submit(&self.lv);
+                }
                 return;
             }
-            self.apply_volume(self.vol_level as i32 + if delta > 0 { 1 } else { -1 });
+            self.apply_volume(i32::from(self.vol_level) + if delta > 0 { 1 } else { -1 });
         }
 
         // ---- the widget card ----
@@ -864,7 +857,9 @@ mod device {
             let now = self.now();
             let mut w = IDLE_MS;
             if self.aud.is_open() {
-                w = w.min(audio::CREDIT_MS);
+                // The loader drains a 30 ms block every 30 ms and the ring has to hand it the next one: waking only
+                // for the 250 ms credit left the queue with nothing to play between them.
+                w = w.min(audio::TICK_MS);
             }
             if !self.heard && self.needs_phone() {
                 w = w.min((self.next_hello.wrapping_sub(now) as i32).max(0) as u32);

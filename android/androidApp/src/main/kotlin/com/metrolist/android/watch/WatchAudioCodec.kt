@@ -11,20 +11,26 @@ import kotlin.math.sin
 /**
  * The phone's side of the watch's speaker: what the source audio is turned into before it goes over the app channel.
  *
- * The watch's loader plays IMA ADPCM (`docs/abi-1.4.md`, "Audio"). `wp2apps play` streams 10.67 kHz - 2/3 of the
- * 16 kHz the watch's DAC runs at - because a BLE link carries about 0.8x of 16 kHz ADPCM; the watch interpolates
- * 2 -> 3 and low-passes the image. This does the same from the phone's own PCM, in the shape `docs/speaker-tuning.md`
- * measured on a real watch: a cut under ~160 Hz, a dip at 900 Hz, a shelf off the top and a ceiling, so the stream does
- * not drive the little driver into distortion.
+ * The watch's loader plays 16-bit mono PCM at 8, 16, 24, 32 or 48 kHz and IMA ADPCM arrives as `M1a` blocks
+ * (`docs/abi-1.4.md`, "Audio"). The stream goes over the link at 8 kHz - 6.1 KiB/s of ADPCM - because a real BLE link
+ * carries about 0.68-0.78x of a 16 kHz ADPCM stream (`docs/speaker-tuning.md`), and the watch's own speaker is only
+ * flat to 4 kHz. It also doubles the time a block fills the loader's 6 KiB queue with: 30 ms for one block, twelve
+ * blocks of the queue, and the watch app's own ring in front of it.
+ *
+ * The shaping is the one `docs/speaker-tuning.md` measured on a real watch: a cut under ~160 Hz, a dip at 900 Hz, a
+ * shelf off the top and a ceiling, so the stream does not drive the little driver into distortion.
  *
  * Nothing here touches Android: the encoder, the resampler and the tuning are plain Kotlin, covered by host tests.
  */
 internal object WatchAudioCodec {
-    /** The rate the watch plays at. */
+    /** The rate the watch's DAC runs at. */
     const val PLAY_RATE = 16_000
 
-    /** The rate that goes over the link: 2/3 of it, interpolated back up on the watch. */
-    const val LINK_RATE = 10_667
+    /** The rate that goes over the link, in kHz: what the watch's speaker is opened at. */
+    const val LINK_KHZ = 8
+
+    /** The rate that goes over the link. */
+    const val LINK_RATE = LINK_KHZ * 1_000
 
     /** Samples in one block: two per code, and the block carries [WatchProtocol.STREAM_CODES] codes. */
     const val BLOCK_SAMPLES = WatchProtocol.STREAM_CODES * 2
@@ -222,7 +228,7 @@ internal class Biquad(
 internal class WatchDownmixer(
     private val sourceRate: Int,
 ) {
-    private val inputLowPass = Biquad.lowPass(sourceRate, 4_800.0)
+    private val inputLowPass = Biquad.lowPass(sourceRate, 3_400.0)
     private val cut = Biquad.highPass(sourceRate, 160.0)
     private val body = Biquad.peak(sourceRate, 420.0, 6.0, 0.9)
     private val dip = Biquad.peak(sourceRate, 900.0, -5.0, 0.8)
