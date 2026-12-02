@@ -16,6 +16,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.AudioDeviceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -495,15 +496,22 @@ class WatchLinkService : Service() {
             WatchProtocol.OUT_EARPHONES -> {
                 stopWatchStream()
                 player.disconnectCast()
-                outputs.routeToEarphones(true)
+                // The platform keeps media on the headset while it is connected: the player has to name the device.
+                routeTo(picked.device)
             }
             else -> {
                 stopWatchStream()
                 player.disconnectCast()
-                outputs.routeToEarphones(false)
+                routeTo(picked.device ?: outputs.speaker())
             }
         }
         sendOutputs(link)
+    }
+
+    /** Puts the phone's own audio on one device: its speaker, or the headset the row means. */
+    private suspend fun routeTo(device: AudioDeviceInfo?) {
+        // The player lives on the main thread, like every other remote call.
+        withContext(Dispatchers.Main.immediate) { player.setOutputDeviceFromRemote(device) }
     }
 
     /**
@@ -520,6 +528,9 @@ class WatchLinkService : Service() {
     private suspend fun stopWatchStream() {
         if (!stream.running) return
         stream.stop()
+        // The watch keeps its speaker open (and reports credit every 250 ms) until it hears so: a stream stopped only
+        // on this side would come back on the next credit.
+        channel?.let { link -> runCatching { link.send(WatchProtocol.audioStop()) } }
         val restore = mutedVolume
         mutedVolume = null
         if (restore != null) withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(restore) }

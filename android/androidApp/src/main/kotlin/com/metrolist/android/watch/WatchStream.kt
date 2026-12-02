@@ -65,9 +65,18 @@ internal class WatchStream(
     var running: Boolean = false
         private set
 
+    /**
+     * The watch asked for its speaker and has not been let go since. A stopped stream must not come back from a
+     * credit: an open speaker's watch reports credit every 250 ms, so a stop that the next credit undoes would leave
+     * the sound on the watch after the user moved it to the phone.
+     */
+    @Volatile
+    private var armed = false
+
     /** The watch opened its speaker (`M1R`, or a fresh app on a link that was already streaming): start at block 0. */
     fun ready() {
         stop()
+        armed = true
         sent = 0
         allowed = 0
         start()
@@ -82,6 +91,8 @@ internal class WatchStream(
         next: Int,
         room: Int,
     ) {
+        // A speaker nobody asked for (the phone moved the sound elsewhere): its credit is not an invitation.
+        if (!armed) return
         val base = sent
         // Signed, so a `next` a couple of blocks behind the frames in flight is still this stream's.
         val ahead = ((next - base + 0x8000) and 0xFFFF) - 0x8000
@@ -117,6 +128,8 @@ internal class WatchStream(
                         WatchAudioTap.clear()
                         running = false
                         if (!stopping) {
+                            // The phone's sink was unmuted for it: a credit must not restart into double audio.
+                            armed = false
                             Log.w(TAG, "watch stream ended on its own after $sent blocks")
                             onStopped()
                         }
@@ -198,6 +211,7 @@ internal class WatchStream(
 
     fun stop() {
         stopping = true
+        armed = false
         // The job in flight is no longer this run: its cleanup must not reach the one that follows.
         generation++
         job?.cancel()

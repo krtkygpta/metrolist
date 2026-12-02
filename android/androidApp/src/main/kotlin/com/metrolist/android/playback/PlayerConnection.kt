@@ -1680,6 +1680,11 @@ class PlayerConnection(
         )
     }
 
+    /** Sends the player's audio to one output device, or back to the platform's choice when `null`. */
+    fun setOutputDeviceFromRemote(device: Any?) {
+        musicService?.player?.setPreferredDevice(device)
+    }
+
     fun applyAudioPreferences() {
         musicService?.player?.applyAudioPreferences()
     }

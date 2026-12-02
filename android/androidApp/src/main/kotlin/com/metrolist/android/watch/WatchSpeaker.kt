@@ -8,7 +8,6 @@ package com.metrolist.android.watch
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.os.Build
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
@@ -143,6 +142,8 @@ internal data class WatchOutput(
     val kind: Int,
     val name: String,
     val colour: Int,
+    /** The phone's own device this row means: its speaker, or one headset. Null for a Cast receiver and the watch. */
+    val device: AudioDeviceInfo? = null,
 ) {
     fun toProtocol(): WatchProtocol.Output = WatchProtocol.Output(id, kind, name, colour)
 }
@@ -185,7 +186,7 @@ internal class WatchOutputs(
         watching: Boolean,
     ): List<WatchOutput> {
         val rows = ArrayList<WatchOutput>(WatchProtocol.MAX_OUTPUTS)
-        rows += WatchOutput(ID_PHONE, WatchProtocol.OUT_PHONE, "This phone", 0x5AEB)
+        rows += WatchOutput(ID_PHONE, WatchProtocol.OUT_PHONE, "This phone", 0x5AEB, speaker())
         audioDevices().forEachIndexed { index, device ->
             if (rows.size < WatchProtocol.MAX_OUTPUTS - 2) {
                 rows +=
@@ -194,6 +195,7 @@ internal class WatchOutputs(
                         WatchProtocol.OUT_EARPHONES,
                         deviceName(device),
                         0x2D6A,
+                        device,
                     )
             }
         }
@@ -218,6 +220,14 @@ internal class WatchOutputs(
     /** True when the phone has earphones for the watch to offer. */
     fun hasEarphones(): Boolean = audioDevices().isNotEmpty()
 
+    /**
+     * The phone's built-in speaker. Android routes media to a connected headset by itself, so "this phone" has to name
+     * the speaker and only the player's own preferred device can move the sound off the headset.
+     */
+    fun speaker(): AudioDeviceInfo? =
+        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+
     private fun audioDevices(): List<AudioDeviceInfo> =
         audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .filter { it.type in EARPHONE_TYPES }
@@ -234,17 +244,4 @@ internal class WatchOutputs(
         }
     }
 
-    /**
-     * Moves the phone's own audio between its speaker and its earphones. Android has no way to *choose* a media
-     * output for the app; the platform routes to A2DP while it is on, so leaving the speaker means turning the
-     * A2DP route off, which is what the (deprecated) call does and what every music app does for this.
-     */
-    @Suppress("DEPRECATION")
-    fun routeToEarphones(on: Boolean) {
-        runCatching { audio.setBluetoothA2dpOn(on) }
-        if (!on && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            // The speaker is what is left once A2DP is off; nothing else to ask for.
-            runCatching { audio.clearCommunicationDevice() }
-        }
-    }
 }
