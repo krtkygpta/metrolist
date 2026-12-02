@@ -24,13 +24,13 @@ import kotlinx.coroutines.launch
  * tuning the SDK measured on a real watch, and sends it one block per credit the watch reports (`M1F next room`). The
  * watch's 6 KiB queue is the buffer, so the stream follows the watch's DAC clock rather than the link's speed.
  *
- * Blocks are *pipelined*: [WINDOW] frames are in flight at once instead of one per round trip. A real link carried
- * 0.68x of a 16 kHz stream when the host waited for each answer (`docs/speaker-tuning.md`), which is barely 1x of the
- * 10.67 kHz this sends - a stream that stalls for want of a few frames. The watch accepts a block that is ahead of
- * what it wanted (one lost frame costs one click and not the stream), so the numbers never have to rewind.
+ * Blocks go out in the order they are made, and four frames stay unanswered at once (the stub drops a fifth).
+ * [WatchChannel] writes them in submission order, so a block cannot reach the watch ahead of the one before it; a
+ * block that arrives out of order is discarded as already played, which is one 22 ms hole per scrambled frame.
  */
 internal class WatchStream(
-    private val send: suspend (ByteArray) -> Unit,
+    /** Hands one frame to the link in call order; false when the link cannot take it this pass. */
+    private val send: (ByteArray) -> Boolean,
     /** The stream ended without being asked to (a dead link): whatever muted the phone's sink for it is undone. */
     private val onStopped: () -> Unit = {},
 ) {
@@ -147,7 +147,8 @@ internal class WatchStream(
         val mono = ShortArray(CHUNK_SAMPLES)
         val tail = ShortArray(WatchAudioCodec.BLOCK_SAMPLES * TAIL_BLOCKS)
         var tailCount = 0
-        val flight = ArrayList<Job>(WINDOW)
+        // A block the link would not take this pass; it keeps its place at the head of the queue.
+        var pending: ByteArray? = null
         send(WatchProtocol.audioOpen(WatchAudioCodec.PLAY_RATE / 1000, upsample = true))
         while (isActive && !stopping) {
             val tapRate = WatchAudioTap.sampleRate
@@ -178,22 +179,19 @@ internal class WatchStream(
                     }
                 }
             }
-            flight.removeAll { it.isCompleted }
-            while (sent < allowed && flight.size < WINDOW) {
-                val block = queue.tryReceive().getOrNull() ?: break
-                val seq = sent
+            while (sent < allowed) {
+                val block = pending ?: queue.tryReceive().getOrNull() ?: break
+                // Handed over from this one loop, so seq order is submission order and the link keeps it.
+                if (!send(WatchProtocol.audioBlock(sent, block))) {
+                    pending = block
+                    break
+                }
+                pending = null
                 sent++
-                // One frame at a time would be a round trip per 22 ms of music; the window keeps the link busy.
-                flight +=
-                    launch {
-                        runCatching { send(WatchProtocol.audioBlock(seq, block)) }
-                            .onFailure { Log.w(TAG, "watch stream block $seq failed", it) }
-                    }
             }
             delay(STEP_MS)
         }
-        // The page changed under the stream: the frames already out are paced, nothing new is queued.
-        flight.forEach { it.cancel() }
+        // The page changed under the stream: nothing new is handed over; the link plays out what it has.
     }
 
     /** One more block; a full queue drops its oldest, so the sound follows the song instead of trailing it. */
@@ -225,7 +223,7 @@ internal class WatchStream(
     private companion object {
         const val TAG = "MetrolistWatch"
 
-        /** Frames in flight: the stub keeps four unanswered and drops a fifth. */
+        /** App messages in flight: the stub keeps four unanswered and drops a fifth (see [WatchChannel]). */
         const val WINDOW = 4
 
         /** How often the loop looks at the tap and the credits. */

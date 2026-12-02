@@ -17,12 +17,17 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
@@ -64,12 +69,29 @@ internal class WatchChannel(
     /** The status of each app message the watch took, in the order the frames went out. */
     private val msgStatus = Channel<Int>(Channel.UNLIMITED)
 
+    /** Messages waiting for the wire, in the order their callers submitted them. */
+    private val outbox = Channel<Outgoing>(OUTBOX)
+
+    /** The frames the watch has not answered yet, oldest first: its statuses come back in this order. */
+    private val waiters = ArrayDeque<CompletableDeferred<Int>>()
+
     /** GATT takes one write at a time. Only the write is serialized: the wait for its answer is not. */
     private val writeLock = Mutex()
+
+    /** The writer and the status demux live as long as the link does. */
+    private val linkScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var pumpJob: Job? = null
+    private var statusJob: Job? = null
 
     /** Completes the write-with-response in flight, for a frame too big for a no-response write. */
     @Volatile
     private var writeDone: CompletableDeferred<Int>? = null
+
+    /** One sealed app message and the status the watch will answer it with. */
+    private class Outgoing(
+        val sealed: ByteArray,
+        val done: CompletableDeferred<Int>,
+    )
 
     private val callback =
         object : BluetoothGattCallback() {
@@ -255,6 +277,8 @@ internal class WatchChannel(
             ?: error("No channel key: the firmware needs the patched stub with K")
         key = ByteArray(16) { match.groupValues[1].substring(it * 2, it * 2 + 2).toInt(16).toByte() }
         connected = true
+        statusJob = linkScope.launch { demux() }
+        pumpJob = linkScope.launch { pump() }
         if (ping() == null) error("The firmware channel did not answer")
     }
 
@@ -301,11 +325,10 @@ internal class WatchChannel(
      * cannot do anything with an exception.
      */
     suspend fun send(data: ByteArray): Int {
-        require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
         var pause = 20L
         var status = -1
         repeat(ATTEMPTS) { attempt ->
-            status = frame(data)
+            status = deliver(data)
             if (status >= 0 && status != FirmwareChannel.STATUS_FULL && status != STATUS_PAUSED) return status
             if (attempt < ATTEMPTS - 1) {
                 delay(pause)
@@ -315,20 +338,61 @@ internal class WatchChannel(
         return status
     }
 
-    /** One `MSG` frame and the status the stub answered it with. */
-    private suspend fun frame(data: ByteArray): Int =
-        msgFlight.withPermit {
-            val k = key ?: return@withPermit -1
-            val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
-            if (!writeFrame(sealed)) return@withPermit -1
-            withTimeoutOrNull(MSG_REPLY_MS) { msgStatus.receive() } ?: -1
+    /**
+     * Hands one app message to the link in the order it was submitted, without waiting for the watch: false when the
+     * link is gone or the outbox is full. This is what the audio stream uses - the frames must go out in `seq` order,
+     * and a wait per frame would pace the stream at one block a round trip.
+     */
+    fun submit(data: ByteArray): Boolean {
+        require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
+        val k = key ?: return false
+        if (!connected) return false
+        val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
+        return outbox.trySend(Outgoing(sealed, CompletableDeferred())).isSuccess
+    }
+
+    /** One `MSG` frame on the wire, and the status the stub answered it with. */
+    private suspend fun deliver(data: ByteArray): Int {
+        require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
+        val k = key ?: return -1
+        val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
+        val done = CompletableDeferred<Int>()
+        if (!outbox.trySend(Outgoing(sealed, done)).isSuccess) return -1
+        return withTimeoutOrNull(MSG_REPLY_MS) { done.await() } ?: -1
+    }
+
+    /**
+     * Writes the outbox one frame at a time, in submission order, and never waits for the answer: that is why the
+     * frames cannot overtake each other. The window is what stops a fifth from arriving at a stub that drops it.
+     */
+    private suspend fun pump() {
+        for (out in outbox) {
+            msgFlight.acquire()
+            if (!writeFrame(out.sealed, out)) {
+                out.done.complete(-1)
+                msgFlight.release()
+            }
         }
+    }
+
+    /** Gives each status to the oldest unanswered frame, which is the one the stub answered. */
+    private suspend fun demux() {
+        for (status in msgStatus) {
+            val done = synchronized(waiters) { waiters.removeFirstOrNull() }
+            if (done == null) continue
+            done.complete(status)
+            msgFlight.release()
+        }
+    }
 
     /**
      * One sealed frame on the command characteristic, returning as soon as the stack has it when that needs no
      * response - the app's own reply is the real acknowledgement - so four frames can be away at once.
      */
-    private suspend fun writeFrame(bytes: ByteArray): Boolean =
+    private suspend fun writeFrame(
+        bytes: ByteArray,
+        out: Outgoing,
+    ): Boolean =
         writeLock.withLock {
             val g = gatt ?: return@withLock false
             val c = characteristic(CMD_W) ?: return@withLock false
@@ -341,6 +405,8 @@ internal class WatchChannel(
             val done = CompletableDeferred<Int>()
             val acked = type == BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             writeDone = if (acked) done else null
+            // Registered under the write lock, so the queue order is the order the frames go on the wire.
+            synchronized(waiters) { waiters.addLast(out.done) }
             val started =
                 runCatching {
                     if (Build.VERSION.SDK_INT >= 33) {
@@ -355,6 +421,7 @@ internal class WatchChannel(
                     }
                 }.getOrDefault(false)
             if (!started) {
+                synchronized(waiters) { waiters.remove(out.done) }
                 writeDone = null
                 return@withLock false
             }
@@ -368,6 +435,17 @@ internal class WatchChannel(
         connected = false
         key?.fill(0)
         key = null
+        pumpJob?.cancel()
+        pumpJob = null
+        statusJob?.cancel()
+        statusJob = null
+        linkScope.cancel()
+        // Nobody is waiting for these any more: a caller that still is gets -1 instead of its timeout.
+        synchronized(waiters) {
+            while (true) (waiters.removeFirstOrNull() ?: break).complete(-1)
+        }
+        outbox.close()
+        msgStatus.close()
         gatt?.let {
             runCatching { it.disconnect() }
             runCatching { it.close() }
@@ -383,6 +461,9 @@ internal class WatchChannel(
 
         /** App messages in flight: the stub keeps four unanswered and drops a fifth. */
         private const val WINDOW = 4
+
+        /** Messages the caller may have handed over and the link has not written yet. */
+        private const val OUTBOX = 16
 
         /** How long one message's status may take before the frame counts as lost: the watch answers in an interval. */
         private const val MSG_REPLY_MS = 600L

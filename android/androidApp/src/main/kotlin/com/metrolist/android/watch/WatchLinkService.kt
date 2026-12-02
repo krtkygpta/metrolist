@@ -80,7 +80,7 @@ class WatchLinkService : Service() {
     private val outputs by lazy { WatchOutputs(this) }
 
     /** The phone's player into the watch's speaker, while the watch is the output. */
-    private val stream by lazy { WatchStream({ frame -> channel?.send(frame) }, ::streamStopped) }
+    private val stream by lazy { WatchStream({ frame -> channel?.submit(frame) == true }, ::streamStopped) }
 
     /** The stream ended without being asked to (a dead link): the phone's own sink was muted for it, so undo that. */
     private fun streamStopped() {
@@ -316,6 +316,9 @@ class WatchLinkService : Service() {
     private suspend fun pollEvents(link: WatchChannel) {
         while (currentCoroutineContext().isActive) {
             delay(250)
+            // While the stream runs the link is busy with audio and every block already makes the stub emit its
+            // events; a PING every 250 ms only competes with a block for the one GATT write slot.
+            if (stream.running) continue
             runCatching { link.ping() }
                 .onFailure { Log.w(TAG, "watch event poll failed", it) }
         }
