@@ -41,12 +41,14 @@ pub const CREDIT_MS: u32 = 250;
 /// How often the app wakes while the speaker is open: the loader drains every 30 ms and the ring has to follow it.
 pub const TICK_MS: u32 = 40;
 
-/// Blocks the app holds for reordering. At the 8 kHz link one is 30 ms, so the ring is 480 ms.
-const RING: usize = 16;
+/// Blocks the app holds for reordering. At the 8 kHz link one is 30 ms, so the ring is 730 ms: enough that a burst
+/// of lost link time passes without the ring running dry and the loader clicking between blocks.
+const RING: usize = 24;
 /// A block as it comes off the wire: 3 header bytes and at most 122 codes, with a byte to spare.
 const MAX_BLOCK: usize = 3 + BLOCK_CODES + 1;
-/// Blocks that have to be waiting before the speaker starts: 150 ms, so it starts with sound behind it.
-const PREBUF: u32 = 5;
+/// Blocks that have to be waiting before the speaker starts: 240 ms, so it starts with sound behind it and the loader's
+/// queue is full, not nearly empty, on the first write.
+const PREBUF: u32 = 8;
 /// How long the ring waits for a block before the ones behind it play without it.
 const GAP_MS: u32 = 120;
 /// A phone that stops filling the ring (the end of a song, a stall) still gets sound after this long.
@@ -222,6 +224,9 @@ pub struct Stream {
     hold: i16,
     /// `hold` is a real sample (the first block has nothing to carry).
     carried: bool,
+    /// The loader closed the speaker under the stream (a call, an alarm, the panel going dark): nothing more plays
+    /// until the app opens it again.
+    lost: bool,
 }
 
 impl Stream {
@@ -238,6 +243,7 @@ impl Stream {
             filter: lowpass(),
             hold: 0,
             carried: false,
+            lost: false,
         }
     }
 
@@ -257,6 +263,7 @@ impl Stream {
         self.reported = 0;
         self.hold = 0;
         self.carried = false;
+        self.lost = false;
         self.filter = lowpass();
         let _ = api.audio_volume(100);
         if self.open {
@@ -360,6 +367,15 @@ impl Stream {
         }
         let n = if self.up { self.interpolate(decoded) } else { self.copy(decoded) };
         self.write(api, n);
+        if self.lost {
+            // A closed speaker is not a full queue: writing on would keep decoding into nothing while the phone keeps
+            // sending. Drop the stream instead, so the app sees it closed and opens it again (and says so to the phone).
+            self.lost = false;
+            self.open = false;
+            self.ring.reset();
+            self.started = false;
+            self.gap_from = 0;
+        }
     }
 
     /// The 2 -> 3 interpolation: three samples for every two, at the input's times 0, 2/3 and 4/3. The sample at 4/3
@@ -439,7 +455,11 @@ impl Stream {
         while sent < bytes {
             let took = api.audio_write(&pcm[sent..bytes]);
             if took <= 0 {
-                // 0: the loader's queue is full; `-107`/`-12`: not open any more. Stop writing this block.
+                // 0: the loader's queue is full (it drains in 30 ms, the next write gets it); `-107`/`-12`: the
+                // speaker is gone. Stop writing this block, and let the caller close the stream for the second case.
+                if took < 0 {
+                    self.lost = true;
+                }
                 break;
             }
             sent += took as usize;

@@ -345,8 +345,10 @@ class WatchLinkService : Service() {
                 WatchProtocol.Command.Hello -> {
                     sendNow(link, snapshot())
                     sendCategories(link)
-                    // A watch app that just started has no speaker open: open it again, from block 0.
-                    if (stream.running) stream.ready()
+                    // The stream is left alone: a hello also goes out after a missed heartbeat while the watch is
+                    // still playing, and restarting the blocks there would number them from 0 against a watch whose
+                    // ring is far ahead - every block dropped until the two caught up. A fresh watch app opens its
+                    // own speaker and says `R`, which is what restarts the stream.
                 }
 
                 is WatchProtocol.Command.Browse -> {
@@ -535,6 +537,15 @@ class WatchLinkService : Service() {
         if (picked.kind != WatchProtocol.OUT_WATCH) {
             scope.launch {
                 delay(ROUTE_SETTLE_MS)
+                if (picked.kind != WatchProtocol.OUT_CAST &&
+                    picked.device != null &&
+                    player.outputDeviceId() != picked.device.id
+                ) {
+                    // The AudioTrack did not take the hint (a sink rebuilt under it, or the platform kept the old
+                    // route): name the device once more, this time on the track that is playing now.
+                    routeTo(picked.device)
+                    delay(ROUTE_SETTLE_MS)
+                }
                 val settled = outputs.list(player.castDevices.value, stream.running)
                 val at = outputs.idFor(settled, player.outputDeviceId())
                 sendOutputs(link)
@@ -1041,7 +1052,7 @@ class WatchLinkService : Service() {
         private const val NOW_MS = 3_000L
 
         /** How long the AudioTrack has to report the device it moved to before the watch is told which row is in use. */
-        private const val ROUTE_SETTLE_MS = 600L
+        private const val ROUTE_SETTLE_MS = 900L
         private const val CHANNEL_ID = "metrolist_watch_link"
         private const val NOTIFICATION_ID = 0x77A7
         private const val NOTIFICATION_TITLE = "Metrolist watch link"

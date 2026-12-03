@@ -199,7 +199,7 @@ internal class WatchOutputs(
                     )
             }
         }
-        castDevices.take(WatchProtocol.MAX_OUTPUTS - rows.size - 1).forEachIndexed { index, device ->
+        castDevices.take((WatchProtocol.MAX_OUTPUTS - rows.size - 1).coerceAtLeast(0)).forEachIndexed { index, device ->
             rows += WatchOutput(ID_CAST + index, WatchProtocol.OUT_CAST, device.name, 0x5C9F)
         }
         rows += WatchOutput(ID_WATCH, WatchProtocol.OUT_WATCH, "This watch", 0x6C9E)

@@ -1,6 +1,7 @@
 package com.metrolist.android.playback
 
 import android.media.AudioDeviceInfo
+import android.media.AudioTrack
 import android.media.AudioTimestamp
 import android.os.Build
 import android.os.SystemClock
@@ -37,6 +38,7 @@ internal class DiagnosticAudioOutput(
     private val pcm16 = config.encoding == C.ENCODING_PCM_16BIT
 
     init {
+        if (track != null) live = track
         record("created")
     }
 
@@ -114,7 +116,20 @@ internal class DiagnosticAudioOutput(
 
     override fun release() {
         record("release")
+        if (live === track) live = null
         super.release()
+    }
+
+    companion object {
+        /**
+         * The AudioTrack of the newest output. The one-second probe is enough for diagnostics, but the "Play on" page
+         * has to name where the sound is the moment the user picks a device, so the track is readable at any time.
+         */
+        @Volatile
+        private var live: AudioTrack? = null
+
+        /** Where the playing AudioTrack is routed right now, or null before one exists. */
+        fun routedDeviceId(): Int? = live?.let { track -> runCatching { track.routedDevice?.id }.getOrNull() }
     }
 
     private fun sample() {

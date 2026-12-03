@@ -1529,17 +1529,24 @@ class ExoPlaybackPlayer(
         // visible in the log instead of only in the room.
         scope.launch {
             delay(500)
-            if (preferredAudioDevice?.id != wanted.id || routedAudioDeviceId == wanted.id) return@launch
+            if (preferredAudioDevice?.id != wanted.id || routedDeviceId() == wanted.id) return@launch
+            // A sink that was rebuilt between the two calls keeps the old route: clear the hint first, then name the
+            // device again, which is what makes the AudioTrack that is playing now move.
+            exo.setPreferredAudioDevice(null)
             exo.setPreferredAudioDevice(wanted)
             nextPlayer?.setPreferredAudioDevice(wanted)
             recordPlaybackState(
                 "Android preferred output re-applied.",
-                mapOf("wantedDeviceId" to wanted.id.toString(), "routedDeviceId" to routedAudioDeviceId.toString()),
+                mapOf("wantedDeviceId" to wanted.id.toString(), "routedDeviceId" to routedDeviceId().toString()),
             )
         }
     }
 
-    override fun outputDeviceId(): Int? = routedAudioDeviceId ?: preferredAudioDevice?.id
+    /** The AudioTrack's own routed device first: the cached signal is up to a second old and outlives its track. */
+    private fun routedDeviceId(): Int? =
+        DiagnosticAudioOutput.routedDeviceId() ?: routedAudioDeviceId ?: preferredAudioDevice?.id
+
+    override fun outputDeviceId(): Int? = routedDeviceId()
 
     override fun getAudioSessionId() = exo.audioSessionId
 

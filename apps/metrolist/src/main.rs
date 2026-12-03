@@ -53,6 +53,8 @@ mod device {
     const ROLL_HOLD_MS: u32 = 1400;
     /// A second back within this long is the same swipe delivered twice, not a second press.
     const BACK_GAP_MS: u32 = 250;
+    /// How long after a speaker the loader closed the watch may try to open it again.
+    const REOPEN_MS: u32 = 2000;
     /// Where the volume screen's slider starts (0..=VOL_STEPS), until the user moves it.
     const VOL_START: u8 = 8;
     /// The widget card's value: 39 bytes, the stub's limit.
@@ -126,6 +128,8 @@ mod device {
         widget_len: u8,
         /// Set by the start screen's Back arrow: the event loop leaves the app.
         quit: bool,
+        /// When a speaker the loader closed may be opened again, so a failing open is not retried every tick.
+        reopen_at: u32,
     }
 
     impl App {
@@ -794,6 +798,15 @@ mod device {
 
         fn tick(&mut self) {
             let now = self.now();
+            // The sound first: it is the only thing here with a deadline. Everything below can wait a tick; a loader
+            // that is handed no samples plays nothing.
+            self.aud.tick(self.api, now);
+            if !self.aud.is_open() && self.m.playing_on_watch() && after(now, self.reopen_at) {
+                // The phone still thinks the watch is the output but the loader closed the speaker (a pause, a call,
+                // the panel going dark). Ask for it again instead of leaving the song silent for good.
+                self.reopen_at = now.wrapping_add(REOPEN_MS);
+                self.resume_stream();
+            }
             if self.m.connected && !self.m.alive(now) {
                 self.m.mark_disconnected();
                 self.heard = false;
@@ -821,7 +834,7 @@ mod device {
                     let _ = self.b.submit(&self.lv);
                 }
             }
-            if self.s.kind == Kind::Controller {
+            if self.s.kind == Kind::Controller && !self.aud.is_open() {
                 let mut buf = [0u8; 5];
                 let min = self.clock(&mut buf);
                 if min != self.last_min {
@@ -831,8 +844,11 @@ mod device {
                     self.last_min = min;
                 }
             }
-            self.roll_tick();
-            self.aud.tick(self.api, now);
+            // Nothing cosmetic while the speaker is open: a marquee step is another screen batch, and the loader wants
+            // its next block more than the title wants its next pixel.
+            if !self.aud.is_open() {
+                self.roll_tick();
+            }
         }
 
         /// Back on a stream: the pause closed the loader's speaker, so the phone has to open it again.
@@ -933,6 +949,7 @@ mod device {
             widget_value: [0; WIDGET_VALUE],
             widget_len: 0,
             quit: false,
+            reopen_at: 0,
         };
         if app.on_page {
             // The watch's page next to the face: the player alone, no way out (the watch keeps the keys).
