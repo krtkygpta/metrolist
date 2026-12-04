@@ -310,6 +310,20 @@ internal class WatchChannel(
             result
         }
 
+    /**
+     * The connection interval the stream needs: at the default balanced interval a connection event carries a few
+     * packets, and the stream wants a block frame every 30 ms plus an answer to each, which is more than that. The
+     * watch picks its own interval within what the phone asks for, so this is a request, not a setting.
+     */
+    fun linkSpeed(fast: Boolean) {
+        val g = gatt ?: return
+        runCatching {
+            g.requestConnectionPriority(
+                if (fast) BluetoothGatt.CONNECTION_PRIORITY_HIGH else BluetoothGatt.CONNECTION_PRIORITY_BALANCED,
+            )
+        }
+    }
+
     /** PING answer: the running slot (`0xFF` = none) and flags. */
     suspend fun ping(): Pair<Int, Int>? {
         val reply = request(FirmwareChannel.PING, byteArrayOf(0)) ?: return null

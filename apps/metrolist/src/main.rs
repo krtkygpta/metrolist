@@ -801,7 +801,13 @@ mod device {
             // The sound first: it is the only thing here with a deadline. Everything below can wait a tick; a loader
             // that is handed no samples plays nothing.
             self.aud.tick(self.api, now);
-            if !self.aud.is_open() && self.m.playing_on_watch() && after(now, self.reopen_at) {
+            // A paused song has nothing to send: opening the speaker for it would only keep the panel lit and the
+            // link busy with frames that carry no sound.
+            if !self.aud.is_open()
+                && self.m.playing_on_watch()
+                && self.m.now.playing
+                && after(now, self.reopen_at)
+            {
                 // The phone still thinks the watch is the output but the loader closed the speaker (a pause, a call,
                 // the panel going dark). Ask for it again instead of leaving the song silent for good.
                 self.reopen_at = now.wrapping_add(REOPEN_MS);
@@ -853,7 +859,7 @@ mod device {
 
         /// Back on a stream: the pause closed the loader's speaker, so the phone has to open it again.
         fn resume_stream(&mut self) {
-            if self.m.playing_on_watch() && !self.aud.is_open() {
+            if self.m.playing_on_watch() && self.m.now.playing && !self.aud.is_open() {
                 self.hello_now();
                 let frame = Model::outputs_frame();
                 self.send(&frame);

@@ -231,8 +231,8 @@ internal class WatchStream(
         /** App messages in flight: the stub keeps four unanswered and drops a fifth (see [WatchChannel]). */
         const val WINDOW = 4
 
-        /** Blocks the watch holds for reordering: its ring is 16, on top of the frames in flight (480 ms of sound). */
-        const val RING = 16
+        /** The blocks the watch's reorder ring holds (`RING` in its `audio.rs`, 730 ms at 8 kHz). */
+        const val RING = 24
 
         /** How far the watch's `next` may sit from what has gone out and still be this stream's. */
         const val AHEAD = RING + WINDOW
@@ -249,7 +249,10 @@ internal class WatchStream(
         /** Room for a read's worth of resampled samples, in blocks of 22 ms. */
         const val TAIL_BLOCKS = 16
 
-        /** Blocks waiting for the link: about a second and a half of audio. */
-        const val MAX_QUEUED = 64
+        /**
+         * Blocks waiting for the link: 0.6 s of audio. The watch's own ring and the loader's queue are another second,
+         * so a bigger queue here only puts the sound further behind the song - and behind a pause.
+         */
+        const val MAX_QUEUED = 20
     }
 }

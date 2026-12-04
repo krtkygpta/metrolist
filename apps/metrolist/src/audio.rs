@@ -28,16 +28,23 @@ use cmf_wp2_app::{adpcm, Api};
 
 /// The rate the phone asks for: the watch plays 16 kHz and receives 2/3 of it when the link is slow.
 pub const PLAY_KHZ: u8 = 16;
-/// Codes in a full block, as `wp2apps play` sends them (122 code bytes + 3 header + 3 frame = 128 B).
-pub const BLOCK_CODES: usize = 122;
-/// A block's samples: two per code.
-const BLOCK_SAMPLES: usize = BLOCK_CODES * 2;
+/// Codes in a block the phone sends: 119 code bytes, 3 header bytes and the 5-byte frame make its 128-byte limit.
+/// 238 samples at 8 kHz, 29.75 ms - the block length has to be the phone's, or the two count the queue differently.
+pub const BLOCK_CODES: usize = 119;
+/// The widest block a host may send (the full IMA width), so the sample and ring buffers have room for one.
+const MAX_CODES: usize = 122;
+/// A block's samples: two per code, at the widest block.
+const BLOCK_SAMPLES: usize = MAX_CODES * 2;
 /// The most samples one block makes after the 2 -> 3 interpolation.
 const OUT_SAMPLES: usize = BLOCK_SAMPLES * 3 / 2 + 4;
 /// The loader's queue, in bytes (`docs/abi-1.4.md`, "Audio").
 const QUEUE_BYTES: i32 = 6144;
 /// How often the credit goes out while nothing is being written, so a stalled stream starts again.
 pub const CREDIT_MS: u32 = 250;
+/// The least time between two credits. A credit per block cost the link a frame back for every block forward, and the
+/// app channel carried both directions over one connection: a block every 30 ms and an answer every 30 ms is twice the
+/// frames the stream needs, and the frames it does not get are the blocks it plays late.
+const CREDIT_GAP_MS: u32 = 90;
 /// How often the app wakes while the speaker is open: the loader drains every 30 ms and the ring has to follow it.
 pub const TICK_MS: u32 = 40;
 
@@ -45,7 +52,7 @@ pub const TICK_MS: u32 = 40;
 /// of lost link time passes without the ring running dry and the loader clicking between blocks.
 const RING: usize = 24;
 /// A block as it comes off the wire: 3 header bytes and at most 122 codes, with a byte to spare.
-const MAX_BLOCK: usize = 3 + BLOCK_CODES + 1;
+const MAX_BLOCK: usize = 3 + MAX_CODES + 1;
 /// Blocks that have to be waiting before the speaker starts: 240 ms, so it starts with sound behind it and the loader's
 /// queue is full, not nearly empty, on the first write.
 const PREBUF: u32 = 8;
@@ -305,7 +312,10 @@ impl Stream {
             self.ring.put(slot);
         }
         self.drain(api);
-        self.report(api);
+        let now = api.now();
+        if self.credit_due(now) {
+            self.report(api);
+        }
     }
 
     /// Moves the ring into the loader while it has room. Returns whether a block went out.
@@ -466,6 +476,11 @@ impl Stream {
         }
     }
 
+    /// Whether the phone may be told the ring's room now (`CREDIT_GAP_MS`), so the uplink is not a frame per block.
+    fn credit_due(&self, now: u32) -> bool {
+        now.wrapping_sub(self.reported) >= CREDIT_GAP_MS
+    }
+
     /// `M1F next room`: the block wanted next and how many the ring can still take. The ring, not the loader's
     /// queue: the loader fills from the ring, so counting both would let the phone send more than fits.
     pub fn report(&mut self, api: &Api) {
@@ -474,9 +489,10 @@ impl Stream {
         api.send(&Model::credit_frame(self.ring.played(), room));
     }
 
-    /// One block's PCM bytes: 488 at 8 kHz, 732 with the 2 -> 3 interpolation.
+    /// One block's PCM bytes: 476 at 8 kHz, 714 with the 2 -> 3 interpolation. The phone's block, not the widest one:
+    /// the loader's queue is 12 of these, and a block that does not fit is cut in half by `write`.
     fn block_bytes(&self) -> usize {
-        let decoded = BLOCK_SAMPLES * 2;
+        let decoded = BLOCK_CODES * 2 * 2;
         if self.up { decoded * 3 / 2 } else { decoded }
     }
 
@@ -486,7 +502,8 @@ impl Stream {
         if !self.open {
             return;
         }
-        if self.drain(api) {
+        let wrote = self.drain(api);
+        if wrote && self.credit_due(now) {
             self.report(api);
         } else if now.wrapping_sub(self.reported) >= CREDIT_MS {
             self.report(api);
@@ -663,14 +680,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_block_is_488_bytes_at_8_khz_and_732_upsampled() {
+    fn a_phone_block_is_476_bytes_at_8_khz_and_714_upsampled() {
         let mut s = Stream::new();
-        assert_eq!(s.block_bytes(), 488);
-        // 6144 / 488: twelve blocks, 375 ms of the loader's queue.
+        assert_eq!(s.block_bytes(), 476);
+        // 6144 / 476: twelve blocks, 357 ms of the loader's queue.
         assert_eq!(QUEUE_BYTES / s.block_bytes() as i32, 12);
         s.up = true;
-        assert_eq!(s.block_bytes(), 732);
-        // 6144 / 732: eight blocks, 183 ms - what the 2 -> 3 stream got out of the same queue.
+        assert_eq!(s.block_bytes(), 714);
+        // 6144 / 714: eight blocks, 183 ms - what the 2 -> 3 stream got out of the same queue.
         assert_eq!(QUEUE_BYTES / s.block_bytes() as i32, 8);
     }
 

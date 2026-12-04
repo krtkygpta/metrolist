@@ -49,8 +49,9 @@ internal object WatchAudioTap {
             if (rate == sampleRate && channelCount == channels) return
             sampleRate = rate
             channels = channelCount
-            // A second of the player's own PCM: enough to ride out a link stall without growing with it.
-            samples = ShortArray((rate * channelCount).coerceAtLeast(1))
+            // A quarter second of the player's PCM: the stream reads it every few ms, so a whole second here was only
+            // a second of sound the watch would keep playing after the song was paused.
+            samples = ShortArray((rate * channelCount / 4).coerceAtLeast(1))
             read = 0
             size = 0
         }

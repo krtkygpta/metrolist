@@ -42,6 +42,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -93,6 +94,13 @@ class WatchLinkService : Service() {
 
     /** The local volume the stream muted, put back when the watch stops being the output. */
     private var mutedVolume: Float? = null
+
+    /**
+     * The user picked the watch as the output. Kept apart from [WatchStream.running], which is false while the song is
+     * paused: the picker must still fill the watch's row then.
+     */
+    @Volatile
+    private var watchSelected = false
 
     /** The last now-playing frame, and when: a repeat of it is not worth a frame while the stream runs. */
     private var lastNow: WatchProtocol.NowPlaying? = null
@@ -235,6 +243,7 @@ class WatchLinkService : Service() {
                 backoff = 1_000L
                 coroutineScope {
                     launch { publishState(link) }
+                    launch { followPlayback() }
                     launch { ticker(link) }
                     launch { pollEvents(link) }
                     installRequest?.let { target ->
@@ -391,7 +400,10 @@ class WatchLinkService : Service() {
 
                 is WatchProtocol.Command.WatchVolume -> stream.volume = command.level / 100f
 
-                WatchProtocol.Command.StreamLeave -> stopWatchStream()
+                WatchProtocol.Command.StreamLeave -> {
+                    watchSelected = false
+                    stopWatchStream()
+                }
             }
             // Authoritative state after every command: the watch never keeps an optimistic value.
             if (command !is WatchProtocol.Command.Hello &&
@@ -490,7 +502,7 @@ class WatchLinkService : Service() {
     }
 
     private fun selectedOutput(rows: List<WatchOutput>): Int? {
-        if (stream.running) return WatchOutputs.ID_WATCH
+        if (watchSelected) return WatchOutputs.ID_WATCH
         val cast = player.castState.value
         if (cast.isConnected) {
             val name = cast.device?.name
@@ -512,6 +524,8 @@ class WatchLinkService : Service() {
             sendOutputs(link)
             return
         }
+        // The picker's row is the user's choice, not the stream's state: a paused song keeps the watch's row filled.
+        watchSelected = picked.kind == WatchProtocol.OUT_WATCH
         when (picked.kind) {
             WatchProtocol.OUT_WATCH -> startWatchStream()
             WatchProtocol.OUT_CAST -> {
@@ -566,14 +580,38 @@ class WatchLinkService : Service() {
      */
     private suspend fun startWatchStream() {
         if (stream.running) return
-        mutedVolume = player.volume.value
-        withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(0f) }
+        // A pause keeps the phone's own sink muted, so only the first start saves the level it has to give back.
+        if (mutedVolume == null) {
+            mutedVolume = player.volume.value
+            withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(0f) }
+        }
+        // A stream is about thirty block frames a second, each answered: the default interval is not enough for that.
+        channel?.linkSpeed(true)
         stream.ready()
+    }
+
+    /**
+     * The song's play state while the watch is the output. A pause must silence the watch at once: the link already
+     * holds about a second of sound for it, so the stream stops and the watch is told to close its speaker. Play opens
+     * it again from block 0, which is what `ready` means on both sides.
+     */
+    private suspend fun followPlayback() {
+        player.isPlaying.collectLatest { playing ->
+            // Media3 drops `isPlaying` while it buffers: only a pause that lasts is worth a restart.
+            delay(PLAY_SETTLE_MS)
+            if (!watchSelected) return@collectLatest
+            if (playing && !stream.running) {
+                startWatchStream()
+            } else if (!playing && stream.running) {
+                stopWatchStream()
+            }
+        }
     }
 
     private suspend fun stopWatchStream() {
         if (!stream.running) return
         stream.stop()
+        channel?.linkSpeed(false)
         // The watch keeps its speaker open (and reports credit every 250 ms) until it hears so: a stream stopped only
         // on this side would come back on the next credit.
         channel?.let { link -> runCatching { link.send(WatchProtocol.audioStop()) } }
@@ -1053,6 +1091,9 @@ class WatchLinkService : Service() {
 
         /** How long the AudioTrack has to report the device it moved to before the watch is told which row is in use. */
         private const val ROUTE_SETTLE_MS = 900L
+
+        /** How long a play-state change has to last before the stream follows it (Media3 blips while buffering). */
+        private const val PLAY_SETTLE_MS = 250L
         private const val CHANNEL_ID = "metrolist_watch_link"
         private const val NOTIFICATION_ID = 0x77A7
         private const val NOTIFICATION_TITLE = "Metrolist watch link"
