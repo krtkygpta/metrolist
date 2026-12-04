@@ -332,12 +332,21 @@ impl Stream {
             self.started = true;
         }
         let mut wrote = false;
+        // One question about the loader's queue for the whole pass, not one per block: the answer comes back over the
+        // same app channel the stream's frames use, and the watch's app thread has nothing to spare.
+        let mut queued = api.audio_queued().max(0);
+        let block = self.block_bytes() as i32;
         loop {
             if self.ring.head() {
-                if !self.loader_room(api) {
+                if queued + block > QUEUE_BYTES {
                     break;
                 }
-                self.play_head(api);
+                if !self.play_head(api) {
+                    // The queue filled between the question and the write: the block keeps its place and the next
+                    // tick plays it, instead of losing its 30 ms of the song for good.
+                    break;
+                }
+                queued += block;
                 self.gap_from = 0;
                 wrote = true;
                 continue;
@@ -360,23 +369,24 @@ impl Stream {
         wrote
     }
 
-    /// Whether the loader's 6 KiB queue takes one more block's PCM.
-    fn loader_room(&self, api: &Api) -> bool {
-        api.audio_queued().max(0) + self.block_bytes() as i32 <= QUEUE_BYTES
-    }
-
-    /// Decodes the head block and hands it to the loader.
-    fn play_head(&mut self, api: &Api) {
+    /// Decodes the head block and hands it to the loader. The block leaves the ring only once the loader has taken
+    /// some of its PCM, so a queue that filled behind the room check costs one tick instead of 30 ms of the song.
+    /// Returns whether the block was played.
+    fn play_head(&mut self, api: &Api) -> bool {
         let at = self.ring.at(0);
         let len = unsafe { *core::ptr::addr_of!(RING_LEN) }[at] as usize;
         let block = unsafe { &*core::ptr::addr_of!(RING_BUF) }[at];
         let decoded = decode_into(&block[..len.min(MAX_BLOCK)]);
-        self.ring.advance();
         if decoded == 0 {
-            return;
+            // Not a block: nothing to play, and holding it would stall every block behind it.
+            self.ring.advance();
+            return false;
         }
         let n = if self.up { self.interpolate(decoded) } else { self.copy(decoded) };
-        self.write(api, n);
+        if !self.write(api, n) {
+            return false;
+        }
+        self.ring.advance();
         if self.lost {
             // A closed speaker is not a full queue: writing on would keep decoding into nothing while the phone keeps
             // sending. Drop the stream instead, so the app sees it closed and opens it again (and says so to the phone).
@@ -386,6 +396,7 @@ impl Stream {
             self.started = false;
             self.gap_from = 0;
         }
+        true
     }
 
     /// The 2 -> 3 interpolation: three samples for every two, at the input's times 0, 2/3 and 4/3. The sample at 4/3
@@ -452,7 +463,8 @@ impl Stream {
     }
 
     /// Hands `n` samples (in `OUT`) to the loader, PCM in a static because the stack is not in the app block.
-    fn write(&mut self, api: &Api, n: usize) {
+    /// Returns whether the loader took any of it: nothing taken is its queue full, and the caller may try again.
+    fn write(&mut self, api: &Api, n: usize) -> bool {
         let out = unsafe { &*core::ptr::addr_of!(OUT) };
         let pcm = unsafe { &mut *core::ptr::addr_of_mut!(PCM) };
         let bytes = n * 2;
@@ -474,6 +486,7 @@ impl Stream {
             }
             sent += took as usize;
         }
+        sent > 0
     }
 
     /// Whether the phone may be told the ring's room now (`CREDIT_GAP_MS`), so the uplink is not a frame per block.

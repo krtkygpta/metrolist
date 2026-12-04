@@ -520,8 +520,10 @@ internal class WatchChannel(
         /** Messages the caller may have handed over and the link has not written yet. */
         private const val OUTBOX = 16
 
-        /** How long a frame may go unanswered before the window is given back: the watch answers in an interval. */
-        private const val FLIGHT_MS = 700L
+        /** How long a frame may go unanswered before the window is given back: the watch answers in an interval, and
+         * the watch's own ring rides out a hole this long. It used to be 700 ms, which was a whole second of sound on
+         * the watch: one lost status emptied every buffer the stream had. */
+        private const val FLIGHT_MS = 300L
 
         private const val FLIGHT_NS = FLIGHT_MS * 1_000_000
 

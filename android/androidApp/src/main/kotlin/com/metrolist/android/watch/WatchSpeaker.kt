@@ -19,8 +19,8 @@ import java.nio.ByteOrder
 /**
  * The watch as one of the phone's outputs.
  *
- * The player's decoded PCM is copied out of Media3's processor chain into a one-second ring ([WatchAudioTap]), and a
- * coroutine turns it into 10.67 kHz IMA ADPCM blocks and sends them while the watch reports credit. Muting the
+ * The player's decoded PCM is copied out of Media3's processor chain into a half-second ring ([WatchAudioTap]), and a
+ * coroutine turns it into 8 kHz IMA ADPCM blocks and sends them while the watch reports credit. Muting the
  * phone's own sink hides the duplicate: the tap sits before the sink's volume, so the stream keeps its level.
  */
 internal object WatchAudioTap {
@@ -49,9 +49,10 @@ internal object WatchAudioTap {
             if (rate == sampleRate && channelCount == channels) return
             sampleRate = rate
             channels = channelCount
-            // A quarter second of the player's PCM: the stream reads it every few ms, so a whole second here was only
-            // a second of sound the watch would keep playing after the song was paused.
-            samples = ShortArray((rate * channelCount / 4).coerceAtLeast(1))
+            // Half a second of the player's PCM. The stream reads it every few ms, so a whole second here was only a
+            // second of sound the watch would keep playing after the song was paused - but a quarter second dropped
+            // audio whenever the phone stalled for a moment, and a dropped buffer is a hole in the song.
+            samples = ShortArray((rate * channelCount / 2).coerceAtLeast(1))
             read = 0
             size = 0
         }
@@ -65,14 +66,18 @@ internal object WatchAudioTap {
         synchronized(lock) {
             val capacity = samples.size
             if (capacity == 0) return
-            var n = minOf(count, capacity)
-            if (n == capacity) {
-                // A whole second's backlog: nothing older can still matter, the link is far behind.
-                read = 0
-                size = 0
-            }
-            var at = count - n
+            // Only the newest `capacity` samples can matter: the rest is older than the ring itself.
+            var at = (count - minOf(count, capacity)).coerceAtLeast(0)
+            var n = count - at
             while (n > 0) {
+                if (capacity - size <= 0) {
+                    // The stream is behind the player: give up the oldest sound in chunks instead of the newest, so
+                    // the ring follows the song and can take what just arrived.
+                    val drop = minOf(capacity / 4, size)
+                    if (drop <= 0) break
+                    read = (read + drop) % capacity
+                    size -= drop
+                }
                 val tail = (read + size) % capacity
                 val run = minOf(n, capacity - tail, capacity - size)
                 if (run <= 0) break
@@ -88,7 +93,12 @@ internal object WatchAudioTap {
     fun read(dest: ShortArray): Int {
         synchronized(lock) {
             if (size == 0) return 0
-            val n = minOf(dest.size, size)
+            var n = minOf(dest.size, size)
+            // Whole frames only: a read that stopped between a left and a right sample would shift every pair after
+            // it, and the downmix would average the wrong two channels for the rest of the song.
+            val ch = channels.coerceAtLeast(1)
+            if (n < size) n -= n % ch
+            if (n <= 0) return 0
             var at = 0
             while (at < n) {
                 val run = minOf(n - at, samples.size - read)

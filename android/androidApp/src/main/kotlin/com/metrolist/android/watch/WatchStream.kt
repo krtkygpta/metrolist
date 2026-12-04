@@ -78,13 +78,30 @@ internal class WatchStream(
     @Volatile
     private var armed = false
 
-    /** The watch opened its speaker (`M1R`, or a fresh app on a link that was already streaming): start at block 0. */
-    fun ready() {
+    /**
+     * The phone wants its sound on the watch's speaker: open it (`M1o`) and start at block 0. The service calls this
+     * when the user picks the watch, and again when a paused song starts playing on it.
+     */
+    fun open() {
         stop()
         armed = true
         sent = 0
         allowed = 0
-        start()
+        start(openRequest = true)
+    }
+
+    /**
+     * The watch answered `M1o` with `M1R`: its speaker is open and its ring starts at block 0. That answer is not an
+     * invitation to open the speaker again - opening sends `M1o`, the watch answers `M1R`, and the two would tear the
+     * speaker down and rebuild it for ever, a few blocks at a time. So a running loop ignores it; a loop that is not
+     * running (a fresh watch app on a link that was already streaming) starts here, into the ring the watch just made.
+     */
+    fun ready() {
+        if (running) return
+        armed = true
+        sent = 0
+        allowed = 0
+        start(openRequest = false)
     }
 
     /**
@@ -106,11 +123,12 @@ internal class WatchStream(
         if (ahead < -AHEAD || ahead > AHEAD) return
         val limit = base + ahead + room
         if (limit > allowed) allowed = limit
-        // A loop that stopped on its own carries on where the watch is, not from block 0.
-        if (!running) start()
+        // A loop that stopped on its own carries on where the watch is, not from block 0. Its speaker is already
+        // open (it just reported credit), so no `M1o` goes out.
+        if (!running) start(openRequest = false)
     }
 
-    private fun start() {
+    private fun start(openRequest: Boolean) {
         generation++
         val mine = generation
         running = true
@@ -121,7 +139,7 @@ internal class WatchStream(
         job =
             scope.launch {
                 try {
-                    run()
+                    run(openRequest)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -144,7 +162,7 @@ internal class WatchStream(
             }
     }
 
-    private suspend fun run() = coroutineScope {
+    private suspend fun run(openRequest: Boolean) = coroutineScope {
         var codec = WatchAudioCodec.Encoder()
         var downmixer: WatchDownmixer? = null
         var rate = 0
@@ -155,7 +173,7 @@ internal class WatchStream(
         var tailCount = 0
         // A block the link would not take this pass; it keeps its place at the head of the queue.
         var pending: ByteArray? = null
-        send(WatchProtocol.audioOpen(WatchAudioCodec.LINK_KHZ, upsample = false))
+        if (openRequest) send(WatchProtocol.audioOpen(WatchAudioCodec.LINK_KHZ, upsample = false))
         while (isActive && !stopping) {
             val tapRate = WatchAudioTap.sampleRate
             val tapChannels = WatchAudioTap.channels

@@ -330,9 +330,9 @@ class WatchLinkService : Service() {
     private suspend fun pollEvents(link: WatchChannel) {
         while (currentCoroutineContext().isActive) {
             delay(250)
-            // While the stream runs the link is busy with audio and every block already makes the stub emit its
-            // events; a PING every 250 ms only competes with a block for the one GATT write slot.
-            if (stream.running) continue
+            // The stub only hands the watch's frames (a credit, `R`) over after the host sends one of its own, so this
+            // poll is what carries them even while audio flows: a skipped poll is a stream that waits for its next
+            // credit until the next now-playing frame, seconds later.
             runCatching { link.ping() }
                 .onFailure { Log.w(TAG, "watch event poll failed", it) }
         }
@@ -354,6 +354,9 @@ class WatchLinkService : Service() {
                 WatchProtocol.Command.Hello -> {
                     sendNow(link, snapshot())
                     sendCategories(link)
+                    // A watch app that just started has no speaker open, so a song the watch is supposed to play would
+                    // stay silent until someone picked the output again. The hello says the app is there and listening.
+                    if (watchSelected && player.isPlaying.value && !stream.running) startWatchStream()
                     // The stream is left alone: a hello also goes out after a missed heartbeat while the watch is
                     // still playing, and restarting the blocks there would number them from 0 against a watch whose
                     // ring is far ahead - every block dropped until the two caught up. A fresh watch app opens its
@@ -489,8 +492,15 @@ class WatchLinkService : Service() {
             .onFailure { Log.w(TAG, "sending $what failed (${frame.size} B)", it) }
     }
 
-    /** The watch's "Play on" page: what this phone can play on, and which one it uses now. */
-    private suspend fun sendOutputs(link: WatchChannel) {
+    /**
+     * The watch's "Play on" page: what this phone can play on, and which one it uses now. `reopen` makes a phone that
+     * still has the watch as its output open its speaker again: the watch asks for this page when its speaker closed
+     * under it (a call, an alarm) or never opened, and the row it gets back cannot make sound by itself.
+     */
+    private suspend fun sendOutputs(
+        link: WatchChannel,
+        reopen: Boolean = true,
+    ) {
         // Cast discovery puts mDNS and DLNA on the local network, which Android asks the user about (a plain watch
         // tap must never raise that). Look around only when the app may already use the local network; a receiver
         // found later shows up on the next answer, not on this one.
@@ -499,6 +509,7 @@ class WatchLinkService : Service() {
         }
         val rows = outputs.list(player.castDevices.value, stream.running)
         send(link, WatchProtocol.outputs(selectedOutput(rows), rows.map { it.toProtocol() }), "outputs")
+        if (reopen && watchSelected && player.isPlaying.value) reopenWatchStream()
     }
 
     private fun selectedOutput(rows: List<WatchOutput>): Int? {
@@ -544,7 +555,8 @@ class WatchLinkService : Service() {
                 routeTo(picked.device ?: outputs.speaker())
             }
         }
-        sendOutputs(link)
+        // The row's own action above already opened or closed the stream: the page must not open it a second time.
+        sendOutputs(link, reopen = false)
         // The AudioTrack names its routed device a moment after it is asked to move, so the answer above can still be
         // the old row. The phone's own outputs are told again once the route has settled, and the result is logged:
         // that line is what says whether the sound really moved.
@@ -587,7 +599,16 @@ class WatchLinkService : Service() {
         }
         // A stream is about thirty block frames a second, each answered: the default interval is not enough for that.
         channel?.linkSpeed(true)
-        stream.ready()
+        stream.open()
+    }
+
+    /**
+     * Opens the watch's speaker again, even with a stream loop still alive waiting for credits: a speaker the loader
+     * closed, or one that never opened, answers no credit, so the loop alone cannot bring the sound back.
+     */
+    private suspend fun reopenWatchStream() {
+        stream.stop()
+        startWatchStream()
     }
 
     /**
