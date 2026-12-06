@@ -28,7 +28,10 @@ import kotlinx.coroutines.launch
  * Blocks go out in the order they are made, and four frames stay unanswered at once (the stub drops a fifth).
  * [WatchChannel] writes them in submission order. The watch stores each block under its `seq` and plays them in that
  * order, so a frame that still arrives late is not a hole any more - and the credit counts the ring's free slots, not
- * the loader's, so about 800 ms of sound stands between this loop and the speaker.
+ * the loader's, so about 2.8 s of sound stands between this loop and the speaker. The watch is the buffer because this
+ * loop cannot be: it taps the player as it plays, at 1x, so it can never get ahead of the song by more than the sound it
+ * has already produced. The SDK's own player (`sdk/examples/ytmusic`) keeps 7 s the same way from a file it can encode
+ * faster than real time.
  */
 internal class WatchStream(
     /** Hands one frame to the link in call order; false when the link cannot take it this pass. */
@@ -249,11 +252,15 @@ internal class WatchStream(
         /** App messages in flight: the stub keeps four unanswered and drops a fifth (see [WatchChannel]). */
         const val WINDOW = 4
 
-        /** The blocks the watch's reorder ring holds (`RING` in its `audio.rs`, 730 ms at 8 kHz). */
-        const val RING = 24
+        /** The blocks the watch's reorder ring holds (`RING` in its `audio.rs`, 2.9 s at 8 kHz). */
+        const val RING = 96
 
-        /** How far the watch's `next` may sit from what has gone out and still be this stream's. */
-        const val AHEAD = RING + WINDOW
+        /**
+         * How far the watch's `next` may sit from what has gone out and still be this stream's. The watch is behind by
+         * everything it holds (its whole ring, its loader's queue and a credit's worth of frames), so this is not the
+         * ring but two of them; a stale u16 from before a restart is thousands of blocks away.
+         */
+        const val AHEAD = RING * 2
 
         /** How often the loop looks at the tap and the credits. */
         const val STEP_MS = 8L
@@ -268,9 +275,10 @@ internal class WatchStream(
         const val TAIL_BLOCKS = 16
 
         /**
-         * Blocks waiting for the link: 0.6 s of audio. The watch's own ring and the loader's queue are another second,
-         * so a bigger queue here only puts the sound further behind the song - and behind a pause.
+         * Blocks waiting for the link: 1.9 s. The watch's ring is the buffer that rides out a stall, but a block this
+         * queue gives up on is a hole in the song (the watch jumps to the next one it has), so it has to be able to
+         * hold what a stall of a second or two produces: 33 blocks a second.
          */
-        const val MAX_QUEUED = 20
+        const val MAX_QUEUED = 64
     }
 }

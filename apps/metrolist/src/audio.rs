@@ -17,8 +17,16 @@
 //! Writing every block straight into the loader made the loader's queue the whole buffer, and a link that arrives
 //! late or out of order is a hole in it. The app therefore holds [`RING`] blocks of its own: a block is stored by
 //! `seq`, played only when it is the next one, and a block that is late gets [`GAP_MS`] to turn up before the ones
-//! behind it go anyway. The phone is told about the ring's free slots, not the loader's, so the two buffers hold
-//! about 800 ms of sound between them - enough to ride out the slow moments a real link has.
+//! behind it go anyway. The phone is told about the ring's free slots plus what the loader already holds - the whole
+//! pipeline's room - so the ring fills to its lip: about 3 s of sound stands between the phone and the speaker.
+//!
+//! # How much is held, and why
+//!
+//! The SDK's own player (`sdk/examples/ytmusic`) keeps 320 compressed blocks, 7 s, before it plays a note: it has the
+//! file on the phone and encodes it many times faster than real time. This app has a live tap instead - the phone's
+//! player as it plays - so it cannot get ahead by more than the sound it has already produced. What it can do is start
+//! late: [`PREBUF`] blocks are in hand before the first write, and the ring is big enough that the phone is never
+//! pushed back to a nearly empty buffer by a burst of slow link time.
 //!
 //! Nothing here may use the stack for samples: `audio_write` and `adpcm::decode_block` only take buffers inside the
 //! app block, so every sample buffer is a `static mut`, and so is the PCM chunk handed to the loader.
@@ -48,18 +56,22 @@ const CREDIT_GAP_MS: u32 = 90;
 /// How often the app wakes while the speaker is open: the loader drains every 30 ms and the ring has to follow it.
 pub const TICK_MS: u32 = 40;
 
-/// Blocks the app holds for reordering. At the 8 kHz link one is 30 ms, so the ring is 730 ms: enough that a burst
-/// of lost link time passes without the ring running dry and the loader clicking between blocks.
-const RING: usize = 24;
+/// Blocks the app holds. At the 8 kHz link one is 30 ms, so the ring is 2.9 s: the buffer has to carry a link stall,
+/// because the phone's tap produces at 1x and cannot refill what a stall emptied.
+const RING: usize = 96;
 /// A block as it comes off the wire: 3 header bytes and at most 122 codes, with a byte to spare.
 const MAX_BLOCK: usize = 3 + MAX_CODES + 1;
-/// Blocks that have to be waiting before the speaker starts: 240 ms, so it starts with sound behind it and the loader's
-/// queue is full, not nearly empty, on the first write.
-const PREBUF: u32 = 8;
-/// How long the ring waits for a block before the ones behind it play without it.
-const GAP_MS: u32 = 120;
-/// A phone that stops filling the ring (the end of a song, a stall) still gets sound after this long.
-const START_MS: u32 = 400;
+/// Blocks that have to be waiting before the speaker starts: 1.9 s. The stream starts one buffer deep, not at the
+/// first eight blocks (240 ms, which a single slow frame ate): the price is a second of silence when the watch is
+/// picked as the output, and the payoff is a stream that does not stutter.
+const PREBUF: u32 = 64;
+/// How long the ring waits for a block before the ones behind it play without it. It has to outlast a frame the stub
+/// refused and the phone sent again behind later ones ([`crate::audio`], the phone's `REFUSALS`): too short and the
+/// block is dropped although it is on its way.
+const GAP_MS: u32 = 200;
+/// A phone that stops filling the ring (the end of a song, a stall) still gets sound after this long, with whatever
+/// arrived - a watch that waited for a full [`PREBUF`] from a phone that never fills it would stay silent for good.
+const START_MS: u32 = 3000;
 
 static mut RING_BUF: [[u8; MAX_BLOCK]; RING] = [[0; MAX_BLOCK]; RING];
 static mut RING_LEN: [u8; RING] = [0; RING];
@@ -118,8 +130,8 @@ struct Ring {
     /// The buffer slot `next` sits in. The blocks' bytes rotate with the head, so `RING_BUF[0]` is only the head
     /// while nothing has played yet.
     head: usize,
-    /// Bit `i` set: slot `i` holds block `next + i`.
-    present: u32,
+    /// Bit `i` set: slot `i` holds block `next + i`. A `u128` and not a `u32`: the ring is wider than 32 blocks.
+    present: u128,
     /// One past the highest slot in use.
     high: u32,
 }
@@ -145,14 +157,14 @@ impl Ring {
             return None;
         }
         let slot = d as usize;
-        if self.present & (1 << slot) != 0 {
+        if self.present & (1u128 << slot) != 0 {
             return None;
         }
         Some(slot)
     }
 
     fn put(&mut self, slot: usize) {
-        self.present |= 1 << slot;
+        self.present |= 1u128 << slot;
         self.high = self.high.max(slot as u32 + 1);
     }
 
@@ -197,7 +209,7 @@ impl Ring {
     }
 
     fn shift(&mut self) {
-        self.present = (self.present >> 1) & ((1 << RING) - 1);
+        self.present = (self.present >> 1) & ((1u128 << RING) - 1);
         self.next = self.next.wrapping_add(1);
         self.head = (self.head + 1) % RING;
         self.high = self.high.saturating_sub(1);
@@ -494,11 +506,16 @@ impl Stream {
         now.wrapping_sub(self.reported) >= CREDIT_GAP_MS
     }
 
-    /// `M1F next room`: the block wanted next and how many the ring can still take. The ring, not the loader's
-    /// queue: the loader fills from the ring, so counting both would let the phone send more than fits.
+    /// `M1F next room`: the block the ring wants next and how many blocks the phone may still be ahead of it.
+    ///
+    /// The phone sends only `next + room`, so `room` is the whole pipeline's room, not the ring's free slots alone:
+    /// a block the loader holds has left the ring but is still on the phone's side of the count, and a credit that
+    /// forgot it would throttle the phone at half a ring. With the loader's share added the ring fills to its lip,
+    /// and that - not half of it - is the buffer a stall has to eat.
     pub fn report(&mut self, api: &Api) {
         self.reported = api.now();
-        let room = self.ring.room().min(255) as u8;
+        let loader = (api.audio_queued().max(0) as usize / self.block_bytes()).min(RING);
+        let room = (self.ring.room() as usize + loader).min(255) as u8;
         api.send(&Model::credit_frame(self.ring.played(), room));
     }
 
