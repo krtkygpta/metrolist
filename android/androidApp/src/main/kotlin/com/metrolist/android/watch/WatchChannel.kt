@@ -403,21 +403,28 @@ internal class WatchChannel(
             inFlight.incrementAndGet()
             return true
         }
-        // The stub drops a frame whose inbox was busy without answering it, and that frame would hold its place
-        // for good: four of those and the stream would stop sending. After [FLIGHT_MS] with no answer the window
-        // is given back and the link carries on; the stream numbers its blocks, so the watch sorts out the rest.
-        val oldest = synchronized(waiters) { waiters.firstOrNull() } ?: return false
-        if (System.nanoTime() - oldest.at < FLIGHT_NS) return false
-        synchronized(waiters) {
-            while (true) (waiters.removeFirstOrNull() ?: break).done.complete(-1)
+        // The stub drops a frame whose inbox was busy without answering it, and that frame would hold its place for
+        // good. Give back that one frame after [FLIGHT_MS] with no answer - not the whole window: the other three
+        // carry blocks that are still on their way to the watch, and throwing them away put three more holes in the
+        // song every time a single status went missing. Which is what made the stream click while it still had
+        // seconds of sound in hand.
+        val oldest = synchronized(waiters) { waiters.firstOrNull() }
+        if (oldest == null) {
+            // Nothing left to wait for: the count is out of step with the queue, so start it over.
+            inFlight.set(0)
+            return false
         }
-        inFlight.set(0)
-        Log.w(TAG, "no answer for ${FLIGHT_MS}ms: the app window is given back")
+        if (System.nanoTime() - oldest.at < FLIGHT_NS) return false
+        synchronized(waiters) { waiters.removeFirstOrNull() }
+        oldest.done.complete(-1)
+        releaseFlight()
+        Log.w(TAG, "no answer for ${FLIGHT_MS}ms: one frame given back")
         return false
     }
 
+    /** Gives one place back; never below zero, or the window would open wider than the stub's inbox. */
     private fun releaseFlight() {
-        inFlight.decrementAndGet()
+        inFlight.updateAndGet { if (it > 0) it - 1 else 0 }
     }
 
     /** Gives each status to the oldest unanswered frame, which is the one the stub answered. */
@@ -520,9 +527,8 @@ internal class WatchChannel(
         /** Messages the caller may have handed over and the link has not written yet. */
         private const val OUTBOX = 16
 
-        /** How long a frame may go unanswered before the window is given back: the watch answers in an interval, and
-         * the watch's own ring rides out a hole this long. It used to be 700 ms, which was a whole second of sound on
-         * the watch: one lost status emptied every buffer the stream had. */
+        /** How long a frame may go unanswered before that frame is given back to the window: the watch answers in an
+         * interval, and the watch's ring rides out a hole this long. */
         private const val FLIGHT_MS = 300L
 
         private const val FLIGHT_NS = FLIGHT_MS * 1_000_000

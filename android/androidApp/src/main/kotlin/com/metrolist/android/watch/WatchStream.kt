@@ -275,10 +275,10 @@ internal class WatchStream(
         const val TAIL_BLOCKS = 16
 
         /**
-         * Blocks waiting for the link: 1.9 s. The watch's ring is the buffer that rides out a stall, but a block this
-         * queue gives up on is a hole in the song (the watch jumps to the next one it has), so it has to be able to
-         * hold what a stall of a second or two produces: 33 blocks a second.
+         * Blocks waiting for the link: 0.7 s. It has to cover a slow patch of the link without throwing a block away,
+         * and it must not grow into a second of backlog the watch would then play late: this queue is the only place
+         * where the stream can drift away from the song.
          */
-        const val MAX_QUEUED = 64
+        const val MAX_QUEUED = 24
     }
 }

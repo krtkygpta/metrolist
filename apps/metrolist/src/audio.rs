@@ -61,17 +61,14 @@ pub const TICK_MS: u32 = 40;
 const RING: usize = 96;
 /// A block as it comes off the wire: 3 header bytes and at most 122 codes, with a byte to spare.
 const MAX_BLOCK: usize = 3 + MAX_CODES + 1;
-/// Blocks that have to be waiting before the speaker starts: 1.9 s. The stream starts one buffer deep, not at the
-/// first eight blocks (240 ms, which a single slow frame ate): the price is a second of silence when the watch is
-/// picked as the output, and the payoff is a stream that does not stutter.
-const PREBUF: u32 = 64;
-/// How long the ring waits for a block before the ones behind it play without it. It has to outlast a frame the stub
-/// refused and the phone sent again behind later ones ([`crate::audio`], the phone's `REFUSALS`): too short and the
-/// block is dropped although it is on its way.
-const GAP_MS: u32 = 200;
+/// Blocks that have to be waiting before the speaker starts: 240 ms. A phone that taps its own player produces at 1x,
+/// so whatever this is, it is also the delay between the song and the watch - one buffer deep cost a second and a half
+/// of silence and did not stop the clicks, because the clicks were never a starved buffer (they were blocks given up
+/// on). The ring is deep enough to hold a burst; the stream starts as soon as it has sound.
+const PREBUF: u32 = 8;
 /// A phone that stops filling the ring (the end of a song, a stall) still gets sound after this long, with whatever
 /// arrived - a watch that waited for a full [`PREBUF`] from a phone that never fills it would stay silent for good.
-const START_MS: u32 = 3000;
+const START_MS: u32 = 400;
 
 static mut RING_BUF: [[u8; MAX_BLOCK]; RING] = [[0; MAX_BLOCK]; RING];
 static mut RING_LEN: [u8; RING] = [0; RING];
@@ -232,8 +229,6 @@ pub struct Stream {
     ring: Ring,
     /// The loader is being fed: the prebuffer is full, or the phone stopped filling it.
     started: bool,
-    /// When the head block was first missed while later ones waited (0: the head is here).
-    gap_from: u32,
     /// When the ring started filling, so a phone that never fills it still gets sound.
     filling_from: u32,
     /// 0..=100, squared before it is applied (the stock track level on a real watch is all or nothing).
@@ -256,7 +251,6 @@ impl Stream {
             up: false,
             ring: Ring::new(),
             started: false,
-            gap_from: 0,
             filling_from: 0,
             vol: 100,
             filter: lowpass(),
@@ -277,7 +271,6 @@ impl Stream {
         self.up = up;
         self.ring.reset();
         self.started = false;
-        self.gap_from = 0;
         self.filling_from = api.now().max(1);
         self.reported = 0;
         self.hold = 0;
@@ -359,21 +352,19 @@ impl Stream {
                     break;
                 }
                 queued += block;
-                self.gap_from = 0;
                 wrote = true;
                 continue;
             }
             if self.ring.empty() {
                 break;
             }
-            // A hole: hold the blocks behind it, but not for long - one lost block must cost 30 ms, not the
-            // whole buffer behind it.
-            let now = api.now();
-            if self.gap_from == 0 {
-                self.gap_from = now.max(1);
-                break;
-            }
-            if now.wrapping_sub(self.gap_from) < GAP_MS {
+            // A hole. The block behind it may still be on its way: a frame the stub refused is sent again behind the
+            // ones already in flight (the phone's `REFUSALS`), so it arrives late and out of order. Waiting a fixed
+            // time and then playing round it is what made the stream click - the sound was there to wait with, and
+            // the hole had barely 120 ms to fill. So the hole is held for as long as the loader still has sound to
+            // play, and only given up when the queue is down to the block in hand: a skip then costs one block's
+            // 30 ms, and stopping is worse than that.
+            if queued > block {
                 break;
             }
             self.ring.give_up();
@@ -406,7 +397,6 @@ impl Stream {
             self.open = false;
             self.ring.reset();
             self.started = false;
-            self.gap_from = 0;
         }
         true
     }

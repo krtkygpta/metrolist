@@ -317,12 +317,16 @@ fn text_pill(b: &mut Batch, parent: Obj, x: i16, label: &str) -> Result<Obj, LvE
 
 /// The top-left Back button: a round plate with the arrow, a child of the root so a scrolling page never takes it with
 /// it. It only goes back; the app reads the tap.
+///
+/// The plate is black, like every other plate a glyph sits on. The build flattens a bitmap's transparency onto black
+/// (docs/bitmap-assets.md: there is no alpha channel in v1), so a glyph on anything but black shows its own black
+/// square - on the grey it used to be, the arrow sat in a box. Black on black is the app's rule everywhere else.
 fn back_button(b: &mut Batch, flush: Flush) -> Result<Obj, LvError> {
     let btn = b.create(Class::Btn, ROOT)?;
     b.size(btn, BACK_SIZE, BACK_SIZE)?;
     b.align(btn, Align::TopLeft, BACK_X, BACK_Y)?;
     b.style(btn, Prop::Radius, 0, CIRCLE)?;
-    b.style(btn, Prop::BgColor, 0, ROW_BG)?;
+    b.style(btn, Prop::BgColor, 0, stock::BLACK)?;
     b.style(btn, Prop::BgOpa, 0, 255)?;
     b.style(btn, Prop::BgColor, stock::PRESSED, WHITE)?;
     b.style(btn, Prop::BgOpa, stock::PRESSED, 40)?;
