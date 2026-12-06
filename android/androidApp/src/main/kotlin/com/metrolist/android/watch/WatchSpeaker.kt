@@ -8,6 +8,7 @@ package com.metrolist.android.watch
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
@@ -24,6 +25,8 @@ import java.nio.ByteOrder
  * phone's own sink hides the duplicate: the tap sits before the sink's volume, so the stream keeps its level.
  */
 internal object WatchAudioTap {
+    private const val TAG = "MetrolistWatch"
+
     /** Set while the watch is the output: off, the tee costs one flag read per buffer. */
     @Volatile
     var enabled: Boolean = false
@@ -77,6 +80,7 @@ internal object WatchAudioTap {
                     if (drop <= 0) break
                     read = (read + drop) % capacity
                     size -= drop
+                    Log.w(TAG, "watch tap dropped $drop samples: the stream is behind the player")
                 }
                 val tail = (read + size) % capacity
                 val run = minOf(n, capacity - tail, capacity - size)

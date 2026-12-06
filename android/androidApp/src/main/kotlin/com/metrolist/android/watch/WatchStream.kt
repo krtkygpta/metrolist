@@ -227,6 +227,7 @@ internal class WatchStream(
         // minutes behind. A dropped block leaves a gap the watch jumps on the next block that does arrive.
         queue.tryReceive()
         queue.trySend(block)
+        Log.w(TAG, "watch stream dropped its oldest block: the link is behind by $MAX_QUEUED blocks")
     }
 
     private fun drain() {

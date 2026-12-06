@@ -330,9 +330,11 @@ class WatchLinkService : Service() {
     private suspend fun pollEvents(link: WatchChannel) {
         while (currentCoroutineContext().isActive) {
             delay(250)
-            // The stub only hands the watch's frames (a credit, `R`) over after the host sends one of its own, so this
-            // poll is what carries them even while audio flows: a skipped poll is a stream that waits for its next
-            // credit until the next now-playing frame, seconds later.
+            // While audio flows the block frames themselves flush the watch's own frames (the stub drains after every
+            // host frame, and the loader kicks it as soon as the app sends), so this poll is only for an idle link.
+            // A PING during the stream is worse than useless: it is a frame on the same characteristic, and a block
+            // whose write it got in the way of is 30 ms of the song the watch never plays.
+            if (stream.running) continue
             runCatching { link.ping() }
                 .onFailure { Log.w(TAG, "watch event poll failed", it) }
         }

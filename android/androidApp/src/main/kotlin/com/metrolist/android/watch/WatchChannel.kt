@@ -30,7 +30,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * One GATT client on the already bonded watch, next to Nothing X on the same link.
@@ -63,17 +62,26 @@ internal class WatchChannel(
     private var connectedOnce: CompletableDeferred<Boolean>? = null
     private val requestLock = Mutex()
 
-    /** Frames on the wire unanswered: the stub keeps four and drops a fifth. */
-    private val inFlight = AtomicInteger(0)
-
     /** The status of each app message the watch took, in the order the frames went out. */
     private val msgStatus = Channel<Int>(Channel.UNLIMITED)
 
     /** Messages waiting for the wire, in the order their callers submitted them. */
     private val outbox = Channel<Outgoing>(OUTBOX)
 
-    /** The frames the watch has not answered yet, oldest first: its statuses come back in this order. */
+    /**
+     * The frames written and not answered yet, oldest first: the stub answers every `MSG` it took with one status, in
+     * that order, so each status belongs to the first frame here. This queue is also the window's count: a frame is in
+     * flight for exactly as long as it is in here.
+     */
     private val waiters = ArrayDeque<Outgoing>()
+
+    /**
+     * Frames in [waiters] whose place was already given back after [FLIGHT_MS]: the stub never answered them, so their
+     * status is still owed and is consumed by them when it turns up. They stay in the queue for that reason - a frame
+     * dropped from it would make every later status answer the frame in front of its own, and a `FULL` that lands on a
+     * block already sent is a block the watch never gets.
+     */
+    private var forgiven = 0
 
     /** GATT takes one write at a time. Only the write is serialized: the wait for its answer is not. */
     private val writeLock = Mutex()
@@ -99,6 +107,9 @@ internal class WatchChannel(
 
         /** How many refusals it has come back from. */
         var tries: Int = 0
+
+        /** Its place in the window was given back with no answer: its status still has to be eaten when it comes. */
+        var forgiven: Boolean = false
     }
 
     private val callback =
@@ -212,7 +223,17 @@ internal class WatchChannel(
             service.characteristics.firstOrNull { it.uuid == id }
         }
 
+    /**
+     * One write on a characteristic, under the same lock the stream's frames use. The stack runs one GATT operation at
+     * a time: a PING written while a block frame was going out made the block's write fail to start, and a block that
+     * does not go out is 30 ms of the song the watch never plays. So the two paths take turns instead of racing.
+     */
     private suspend fun write(
+        id: UUID,
+        bytes: ByteArray,
+    ) = writeLock.withLock { writeNow(id, bytes) }
+
+    private suspend fun writeNow(
         id: UUID,
         bytes: ByteArray,
     ) {
@@ -386,53 +407,73 @@ internal class WatchChannel(
     /**
      * Writes the outbox one frame at a time, in submission order, and never waits for the answer: that is why the
      * frames cannot overtake each other. The window is what stops a fifth from arriving at a stub that drops it.
+     *
+     * A frame whose write does not start is written again, never given up: the stack refuses a write while another GATT
+     * operation is in flight (a PING, a reply), and dropping the frame there cost the song one block - which is what
+     * the stutter was, one hole every time a PING went out.
      */
     private suspend fun pump() {
         for (out in outbox) {
-            while (!takeFlight()) delay(2)
-            if (!writeFrame(out.sealed, out)) {
-                out.done.complete(-1)
-                releaseFlight()
+            while (true) {
+                while (!takeFlight()) delay(2)
+                if (writeFrame(out.sealed, out)) break
+                // `writeFrame` took its place back out of `waiters` when the write did not start, so nothing else is
+                // owed here. A link that is gone ends the frame; a busy one gets another try in a moment.
+                if (!connected) {
+                    out.done.complete(-1)
+                    break
+                }
+                delay(WRITE_BACKOFF_MS)
             }
         }
     }
 
     /** One of the [WINDOW] places, or false while they are all taken. */
     private fun takeFlight(): Boolean {
-        if (inFlight.get() < WINDOW) {
-            inFlight.incrementAndGet()
-            return true
+        synchronized(waiters) {
+            val live = waiters.size - forgiven
+            if (live < WINDOW) return true
+            // The stub drops a frame whose inbox was busy without answering it, and that frame would hold its place
+            // for good. Give back that one frame after [FLIGHT_MS] with no answer - not the whole window: the other
+            // three carry blocks that are still on their way to the watch. The frame stays in `waiters`, because its
+            // status is still owed and must not be handed to the frame behind it.
+            val oldest = waiters.firstOrNull()
+            if (oldest == null) {
+                forgiven = 0
+                return true
+            }
+            if (oldest.forgiven || System.nanoTime() - oldest.at < FLIGHT_NS || forgiven >= WINDOW) return false
+            oldest.forgiven = true
+            forgiven++
+            // A block whose status never came is sent once more, as a new frame: the watch's ring keeps a block under
+            // its `seq` and ignores the copy, so a resend costs one frame and can repair the 30 ms hole it would
+            // otherwise leave. Bounded, or a link that answers nothing would double the traffic for ever.
+            if (oldest.retry && oldest.tries < REFUSALS) {
+                val again = Outgoing(oldest.sealed, CompletableDeferred(), retry = true)
+                again.tries = oldest.tries + 1
+                outbox.trySend(again)
+            }
         }
-        // The stub drops a frame whose inbox was busy without answering it, and that frame would hold its place for
-        // good. Give back that one frame after [FLIGHT_MS] with no answer - not the whole window: the other three
-        // carry blocks that are still on their way to the watch, and throwing them away put three more holes in the
-        // song every time a single status went missing. Which is what made the stream click while it still had
-        // seconds of sound in hand.
-        val oldest = synchronized(waiters) { waiters.firstOrNull() }
-        if (oldest == null) {
-            // Nothing left to wait for: the count is out of step with the queue, so start it over.
-            inFlight.set(0)
-            return false
-        }
-        if (System.nanoTime() - oldest.at < FLIGHT_NS) return false
-        synchronized(waiters) { waiters.removeFirstOrNull() }
-        oldest.done.complete(-1)
-        releaseFlight()
         Log.w(TAG, "no answer for ${FLIGHT_MS}ms: one frame given back")
-        return false
-    }
-
-    /** Gives one place back; never below zero, or the window would open wider than the stub's inbox. */
-    private fun releaseFlight() {
-        inFlight.updateAndGet { if (it > 0) it - 1 else 0 }
+        return true
     }
 
     /** Gives each status to the oldest unanswered frame, which is the one the stub answered. */
     private suspend fun demux() {
         for (status in msgStatus) {
-            val out = synchronized(waiters) { waiters.removeFirstOrNull() } ?: continue
+            val out =
+                synchronized(waiters) {
+                    val first = waiters.removeFirstOrNull()
+                    if (first != null && first.forgiven) {
+                        // A frame whose place was given back: the status is still the stub's answer to it, and it is
+                        // eaten here so the next status answers the next frame.
+                        first.forgiven = false
+                        forgiven = (forgiven - 1).coerceAtLeast(0)
+                    }
+                    first
+                } ?: continue
+            if (out.done.isCompleted) continue
             out.done.complete(status)
-            releaseFlight()
             // FULL and PAUSED are answers the stub gives without taking the message: the frame goes again, behind
             // the ones already waiting. The watch's ring keeps the block when it still has room for it.
             if (out.retry &&
@@ -504,8 +545,8 @@ internal class WatchChannel(
         // Nobody is waiting for these any more: a caller that still is gets -1 instead of its timeout.
         synchronized(waiters) {
             while (true) (waiters.removeFirstOrNull() ?: break).done.complete(-1)
+            forgiven = 0
         }
-        inFlight.set(0)
         outbox.close()
         msgStatus.close()
         gatt?.let {
@@ -535,6 +576,9 @@ internal class WatchChannel(
 
         /** Times a frame the stub refused goes again before it is given up on. */
         private const val REFUSALS = 2
+
+        /** How long a frame whose write the stack would not start waits before it is written again. */
+        private const val WRITE_BACKOFF_MS = 4L
 
         /** How long one message's status may take before the frame counts as lost: the watch answers in an interval. */
         private const val MSG_REPLY_MS = 600L
