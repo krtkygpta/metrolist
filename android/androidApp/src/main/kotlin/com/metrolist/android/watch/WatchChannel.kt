@@ -65,8 +65,16 @@ internal class WatchChannel(
     /** The status of each app message the watch took, in the order the frames went out. */
     private val msgStatus = Channel<Int>(Channel.UNLIMITED)
 
-    /** Messages waiting for the wire, in the order their callers submitted them. */
-    private val outbox = Channel<Outgoing>(OUTBOX)
+    /**
+     * Messages waiting for the wire, in the order their callers submitted them - except a repair, which goes in at
+     * the front. A block whose frame never got an answer is one the watch is holding a hole open for: at the front it
+     * reaches the watch while that hole is still open and the block plays; at the back it arrives after the blocks
+     * behind it, and by then the watch has given the hole up and skipped 30 ms of the song.
+     */
+    private val pending = ArrayDeque<Outgoing>()
+
+    /** Wakes the writer for [pending]; conflated, because it only has to say that something is there. */
+    private val pendingSignal = Channel<Unit>(Channel.CONFLATED)
 
     /**
      * The frames written and not answered yet, oldest first: the stub answers every `MSG` it took with one status, in
@@ -391,7 +399,20 @@ internal class WatchChannel(
         val k = key ?: return false
         if (!connected) return false
         val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
-        return outbox.trySend(Outgoing(sealed, CompletableDeferred(), retry = true)).isSuccess
+        return enqueue(Outgoing(sealed, CompletableDeferred(), retry = true), front = false)
+    }
+
+    /** One frame into [pending] - at the front when it repairs a hole; false when the queue is full. */
+    private fun enqueue(
+        out: Outgoing,
+        front: Boolean,
+    ): Boolean {
+        synchronized(pending) {
+            if (pending.size >= OUTBOX) return false
+            if (front) pending.addFirst(out) else pending.addLast(out)
+        }
+        pendingSignal.trySend(Unit)
+        return true
     }
 
     /** One `MSG` frame on the wire, and the status the stub answered it with. */
@@ -400,20 +421,22 @@ internal class WatchChannel(
         val k = key ?: return -1
         val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
         val done = CompletableDeferred<Int>()
-        if (!outbox.trySend(Outgoing(sealed, done, retry = false)).isSuccess) return -1
+        if (!enqueue(Outgoing(sealed, done, retry = false), front = false)) return -1
         return withTimeoutOrNull(MSG_REPLY_MS) { done.await() } ?: -1
     }
 
     /**
-     * Writes the outbox one frame at a time, in submission order, and never waits for the answer: that is why the
-     * frames cannot overtake each other. The window is what stops a fifth from arriving at a stub that drops it.
+     * Writes the queue one frame at a time, in submission order - a repair first - and never waits for the answer:
+     * that is why the frames cannot overtake each other. The window is what stops a fifth from arriving at a stub
+     * that drops it.
      *
      * A frame whose write does not start is written again, never given up: the stack refuses a write while another GATT
      * operation is in flight (a PING, a reply), and dropping the frame there cost the song one block - which is what
      * the stutter was, one hole every time a PING went out.
      */
     private suspend fun pump() {
-        for (out in outbox) {
+        while (true) {
+            val out = nextPending() ?: break
             while (true) {
                 while (!takeFlight()) delay(2)
                 if (writeFrame(out.sealed, out)) break
@@ -426,6 +449,16 @@ internal class WatchChannel(
                 delay(WRITE_BACKOFF_MS)
             }
         }
+    }
+
+    /** The frame to write next, repairs first; null once the link is gone. */
+    private suspend fun nextPending(): Outgoing? {
+        while (connected) {
+            synchronized(pending) { pending.removeFirstOrNull() }?.let { return it }
+            // Ends with the pump job: `close` sets `connected` and cancels it.
+            pendingSignal.receive()
+        }
+        return null
     }
 
     /** One of the [WINDOW] places, or false while they are all taken. */
@@ -451,7 +484,9 @@ internal class WatchChannel(
             if (oldest.retry && oldest.tries < REFUSALS) {
                 val again = Outgoing(oldest.sealed, CompletableDeferred(), retry = true)
                 again.tries = oldest.tries + 1
-                outbox.trySend(again)
+                // Ahead of the blocks that went out after it: the hole the watch holds is this frame's, and it is the
+                // next block that plays, not the newest one.
+                if (enqueue(again, front = true)) Log.w(TAG, "no answer for ${FLIGHT_MS}ms: frame sent again first")
             }
         }
         Log.w(TAG, "no answer for ${FLIGHT_MS}ms: one frame given back")
@@ -481,7 +516,8 @@ internal class WatchChannel(
                 out.tries < REFUSALS
             ) {
                 out.tries++
-                outbox.trySend(out)
+                // Its block is the one the ring is waiting for: it goes before the frames that came after it.
+                if (enqueue(out, front = true)) Log.w(TAG, "frame refused by the watch: sent again first")
             }
         }
     }
@@ -547,7 +583,7 @@ internal class WatchChannel(
             while (true) (waiters.removeFirstOrNull() ?: break).done.complete(-1)
             forgiven = 0
         }
-        outbox.close()
+        synchronized(pending) { pending.clear() }
         msgStatus.close()
         gatt?.let {
             runCatching { it.disconnect() }
@@ -568,9 +604,13 @@ internal class WatchChannel(
         /** Messages the caller may have handed over and the link has not written yet. */
         private const val OUTBOX = 16
 
-        /** How long a frame may go unanswered before that frame is given back to the window: the watch answers in an
-         * interval, and the watch's ring rides out a hole this long. */
-        private const val FLIGHT_MS = 300L
+        /**
+         * How long a frame may go unanswered before that frame is given back to the window: about six connection
+         * intervals. The watch holds a hole open for as long as its loader still has sound, about a third of a second,
+         * and the repair only starts when the wait is over - so the wait has to leave room for the frame to go out, or
+         * the hole is given up before the block that fills it is even sent.
+         */
+        private const val FLIGHT_MS = 200L
 
         private const val FLIGHT_NS = FLIGHT_MS * 1_000_000
 
