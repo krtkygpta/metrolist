@@ -105,6 +105,7 @@ class WatchLinkService : Service() {
     /** The last now-playing frame, and when: a repeat of it is not worth a frame while the stream runs. */
     private var lastNow: WatchProtocol.NowPlaying? = null
 
+    private var lastNowAt = 0L
 
     @Volatile
     private var channel: WatchChannel? = null
@@ -466,15 +467,20 @@ class WatchLinkService : Service() {
         link: WatchChannel,
         now: WatchProtocol.NowPlaying,
     ) {
+        val at = System.currentTimeMillis()
         val last = lastNow
-        // While the watch plays the stream, no frame goes out that only says the song moved on: every frame races a
-        // block for the link's one write slot, and a block that goes out late is 30 ms the watch has to hold a hole
-        // for or skip. A new track, play state or level still goes out at once, so the title never lags behind the
-        // song; the progress bar only moves when nothing is being played on the watch.
-        if (stream.running && last != null && last.copy(positionPercent = now.positionPercent) == now) {
+        // While the watch plays the stream, every frame races a block for the link's one write slot, and each one
+        // waits for a round trip: the progress bar can wait, the sound cannot. A new track or play state still goes
+        // out at once, so the title never lags behind the song.
+        if (stream.running &&
+            last != null &&
+            at - lastNowAt < NOW_MS &&
+            last.copy(positionPercent = now.positionPercent) == now
+        ) {
             return
         }
         lastNow = now
+        lastNowAt = at
         send(link, WatchProtocol.nowPlaying(now), "now playing")
     }
 
@@ -1104,6 +1110,7 @@ class WatchLinkService : Service() {
         private const val TAG = "MetrolistWatch"
 
         /** The shortest gap between two now-playing frames while the watch plays the stream. */
+        private const val NOW_MS = 3_000L
 
         /** How long the AudioTrack has to report the device it moved to before the watch is told which row is in use. */
         private const val ROUTE_SETTLE_MS = 900L
