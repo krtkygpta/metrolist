@@ -8,6 +8,7 @@ package com.metrolist.android.watch
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Build
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -245,6 +246,27 @@ internal class WatchOutputs(
         audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .filter { it.type in EARPHONE_TYPES }
             .sortedBy { it.id }
+
+    /**
+     * Moves the phone's own media between its speaker and its Bluetooth headset.
+     *
+     * Android has no per-app media output: while A2DP is on, everything plays on the headset, and the preferred
+     * device is only a hint the platform may ignore. So leaving the speaker means turning the A2DP route off (what
+     * every music app does for this), and going back to the headset means turning it on. A wired or LE device is
+     * named on the track instead, since no route switch applies to it.
+     */
+    @Suppress("DEPRECATION")
+    fun routeToEarphones(on: Boolean) {
+        runCatching { audio.setBluetoothA2dpOn(on) }
+        if (!on) {
+            // The speaker is what is left once A2DP is off; drop any call-style routing too.
+            runCatching { audio.stopBluetoothSco() }
+            runCatching { audio.isBluetoothScoOn = false }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { audio.clearCommunicationDevice() }
+            }
+        }
+    }
 
     private fun deviceName(device: AudioDeviceInfo): String {
         // A Bluetooth name needs BLUETOOTH_CONNECT: without it the getter throws, and one row without a name must not

@@ -91,7 +91,6 @@ mod device {
         play_pending: Option<u32>,
         /// The category version the browse page was built from.
         root_seen: u8,
-        last_min: u16,
         /// The artwork colour the player's glow was drawn from: a colour the phone repeats is not written again.
         last_colour: u16,
         /// The title the label was last given. Writing it restarts the marquee, and the phone repeats the same title
@@ -141,24 +140,8 @@ mod device {
             self.api.send(data);
         }
 
-        fn clock(&self, buf: &mut [u8; 5]) -> u16 {
-            match self.api.time() {
-                Some(t) => {
-                    screens::clock_text(t.hour, t.minute, buf);
-                    t.hour as u16 * 60 + t.minute as u16
-                }
-                None => {
-                    *buf = *b"--:--";
-                    u16::MAX
-                }
-            }
-        }
-
         /// Replaces the screen by the one of `kind`, built from the model.
         fn go(&mut self, kind: Kind) {
-            let mut clock = [0u8; 5];
-            let min = self.clock(&mut clock);
-            let text = core::str::from_utf8(&clock).unwrap_or("");
             let mut qbuf = [0u8; SEARCH_MAX];
             let qn = self.qlen as usize;
             qbuf[..qn].copy_from_slice(&self.query[..qn]);
@@ -182,7 +165,7 @@ mod device {
             }
             let built = match kind {
                 Kind::Home => screens::home(b, &mut flush),
-                Kind::Controller => screens::controller(b, &mut flush, m, text),
+                Kind::Controller => screens::controller(b, &mut flush, m),
                 Kind::Queue => screens::queue(b, &mut flush, m),
                 Kind::Volume => screens::volume(b, &mut flush, vol),
                 Kind::Browse => screens::browse(b, &mut flush, m),
@@ -197,7 +180,6 @@ mod device {
                 *s = fallback;
             }
             let _ = b.submit(lv);
-            self.last_min = min;
             self.last_now = self.m.now_version;
             self.last_colour = self.m.now.colour;
             self.root_seen = self.m.root_version;
@@ -217,16 +199,12 @@ mod device {
                 return;
             }
             let alive = self.m.alive(self.now());
-            let mut clock = [0u8; 5];
-            self.clock(&mut clock);
-            let text = core::str::from_utf8(&clock).unwrap_or("");
             let s = self.s;
             let m = &*self.m;
             let n = (m.now.tlen as usize).min(TITLE_MAX);
             let new_title = n != self.title_len as usize || self.title_seen[..n] != m.now.title[..n];
             let mut flush = |b: &mut Batch| b.submit(&self.lv);
             let _ = screens::show_now(&mut self.b, &mut flush, &s, m, true);
-            let _ = screens::show_clock(&mut self.b, &s, text);
             let artist = if alive { m.now.artist() } else { "Waiting for phone" };
             let _ = self.b.text(s.artist, artist);
             if new_title {
@@ -840,16 +818,6 @@ mod device {
                     let _ = self.b.submit(&self.lv);
                 }
             }
-            if self.s.kind == Kind::Controller && !self.aud.is_open() {
-                let mut buf = [0u8; 5];
-                let min = self.clock(&mut buf);
-                if min != self.last_min {
-                    let text = core::str::from_utf8(&buf).unwrap_or("");
-                    let _ = screens::show_clock(&mut self.b, &self.s, text);
-                    let _ = self.b.submit(&self.lv);
-                    self.last_min = min;
-                }
-            }
             // Nothing cosmetic while the speaker is open: a marquee step is another screen batch, and the loader wants
             // its next block more than the title wants its next pixel.
             if !self.aud.is_open() {
@@ -936,7 +904,6 @@ mod device {
             list_deadline: 0,
             play_pending: None,
             root_seen: 0,
-            last_min: u16::MAX,
             last_colour: 0,
             title_seen: [0; TITLE_MAX],
             title_len: 0,

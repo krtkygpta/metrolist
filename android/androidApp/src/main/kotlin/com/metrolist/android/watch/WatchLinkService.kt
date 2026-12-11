@@ -626,12 +626,16 @@ class WatchLinkService : Service() {
             WatchProtocol.OUT_EARPHONES -> {
                 stopWatchStream()
                 player.disconnectCast()
-                // The platform keeps media on the headset while it is connected: the player has to name the device.
+                // The platform keeps media on the headset while it is connected: the A2DP route is what really
+                // decides, and the device is named on the track as well for the platform to follow.
+                outputs.routeToEarphones(true)
                 routeTo(picked.device)
             }
             else -> {
                 stopWatchStream()
                 player.disconnectCast()
+                // The speaker is only reachable with A2DP off; naming it alone is a hint Android may ignore.
+                outputs.routeToEarphones(false)
                 routeTo(picked.device ?: outputs.speaker())
             }
         }

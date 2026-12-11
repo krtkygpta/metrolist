@@ -45,7 +45,7 @@ pub const KEY_GO: u8 = 28;
 const TEXT_X: i16 = 28;
 const TEXT_W: i32 = ROW_W - TEXT_X as i32 - 28;
 
-// The player, as offsets from the screen centre: the clock, the track and its artist above, the play button on the
+// The player, as offsets from the screen centre: the track and its artist above, the play button on the
 // screen's centre point inside the progress ring, the skips beside it and a bottom row of volume and queue.
 const DISC: i32 = 150;
 const RING: i32 = 172;
@@ -54,12 +54,12 @@ const DISC_Y: i16 = 0;
 const SIDE: i32 = 72;
 const SIDE_X: i16 = 156;
 const BOTTOM_Y: i16 = 168;
-// The clock, the track and its artist share the band above the ring: the ring's top edge is -86 from the centre and
-// the play disc's -75, so the text ends well clear of the button that used to cover it.
-const CLOCK_Y: i16 = -218;
-const TITLE_Y: i16 = -165;
+// The track and its artist share the band above the ring: the ring's top edge is -86 from the centre and the play
+// disc's -75, so the text ends well clear of the button. The top of the band stays under the loader's status bar
+// (the time at y = 4, about 30 px tall): it is drawn over every app and cannot be switched off.
+const TITLE_Y: i16 = -178;
 const TITLE_H: i32 = 52;
-const ARTIST_Y: i16 = -124;
+const ARTIST_Y: i16 = -136;
 const ARTIST_H: i32 = 26;
 
 // Volume and Queue: one rounded-rectangle text button each, side by side under the play button.
@@ -146,7 +146,6 @@ pub struct Screen {
     /// The title's marquee, shown instead of `title` when the text is wider than its box.
     pub title_roll: Obj,
     pub artist: Obj,
-    pub clock: Obj,
     pub progress: Obj,
     pub prev: Obj,
     pub play: Obj,
@@ -188,7 +187,6 @@ const EMPTY: Screen = Screen {
     title: ROOT,
     title_roll: ROOT,
     artist: ROOT,
-    clock: ROOT,
     progress: ROOT,
     prev: ROOT,
     play: ROOT,
@@ -266,7 +264,21 @@ fn heading(b: &mut Batch, flush: Flush, page: Obj, text: &str, h: i32) -> Result
 /// One Material icon as a bitmap of the package: an `lv_img` whose pixels stay in the app block and are drawn in place
 /// (docs/bitmap-assets.md). It is never clickable, so it does not steal its button's tap, and it is centred on `x`, `y`
 /// from its parent's middle.
+///
+/// A round black plate the bitmap's diagonal across sits behind it first: a bitmap has no alpha channel, so its
+/// transparent corners are black, and inside a circle wider than them they become the circle instead of a box.
 fn icon(b: &mut Batch, flush: Flush, parent: Obj, bm: &Bitmap, x: i16, y: i16) -> Result<Obj, LvError> {
+    room(b, flush)?;
+    // The square's corners are at half its diagonal from the middle: the plate is that wide, rounded.
+    let across = ((bm.w as i32).max(bm.h as i32) * 142 / 100).max(8);
+    let plate = b.create(Class::Obj, parent)?;
+    b.size(plate, across, across)?;
+    b.align(plate, Align::Center, x, y)?;
+    b.style(plate, Prop::Radius, 0, CIRCLE)?;
+    b.style(plate, Prop::BgColor, 0, stock::BLACK)?;
+    b.style(plate, Prop::BgOpa, 0, 255)?;
+    b.style(plate, Prop::BorderWidth, 0, 0)?;
+    b.flags(plate, &[], &[Flag::Clickable, Flag::Scrollable])?;
     room(b, flush)?;
     let img = b.image(parent)?;
     b.set_image(img, bm.px, bm.w, bm.h)?;
@@ -651,14 +663,13 @@ fn round_btn(b: &mut Batch, parent: Obj, size: i32, x: i16, y: i16, fill: i32, o
 
 /// The player: the phone's current track, play / pause, previous / next, the volume on the crown and the queue. One
 /// page; the queue is its own screen ([`queue`]), opened by the bottom row's Queue button.
-pub fn controller(b: &mut Batch, flush: Flush, m: &Model, clock: &str) -> Result<Screen, LvError> {
+pub fn controller(b: &mut Batch, flush: Flush, m: &Model) -> Result<Screen, LvError> {
     room(b, flush)?;
     let mut s = Screen { kind: Kind::Controller, ..EMPTY };
     let body = page_black(b, ROOT)?;
     s.page = body;
     // Behind everything: the artwork's colour as a soft glow around the play button, fading into the black page.
     glow(b, flush, body, m.now.colour, &mut s.glow)?;
-    s.clock = centred(b, body, CLOCK_Y, 160, 22, clock, GREY, Some(F24))?;
     // One line each: the title centred when it fits and a marquee when it does not, never wrapped (a second line would
     // push the artist down into the play disc).
     s.title = centred(b, body, TITLE_Y, TITLE_BOX, TITLE_H, m.now.title(), WHITE, Some(F36))?;
@@ -684,6 +695,8 @@ pub fn controller(b: &mut Batch, flush: Flush, m: &Model, clock: &str) -> Result
     b.flags(ring, &[], &[Flag::Clickable, Flag::Scrollable])?;
     s.progress = ring;
 
+    // Opaque black, not see-through: a bitmap has no alpha channel (its transparency is flattened onto black), so a
+    // translucent button would show the icon's black plate as a box. The button's black is the plate's.
     s.play = round_btn(b, body, DISC, 0, DISC_Y, stock::BLACK, 255)?;
     s.pause_icon = icon(b, flush, s.play, &bitmaps::PAUSE, 0, 0)?;
     s.play_icon = icon(b, flush, s.play, &bitmaps::PLAY_ARROW, 2, 0)?;
@@ -782,7 +795,7 @@ pub fn volume(b: &mut Batch, flush: Flush, level: u8) -> Result<Screen, LvError>
     let mut s = Screen { kind: Kind::Volume, ..EMPTY };
     let body = page_black(b, ROOT)?;
     s.page = body;
-    s.clock = centred(b, body, VOL_TITLE_Y, 300, 40, "Volume", WHITE, Some(F36))?;
+    s.volume = centred(b, body, VOL_TITLE_Y, 300, 40, "Volume", WHITE, Some(F36))?;
     s.hint = centred(b, body, VOL_MSG_Y, 380, 36, VOL_MSG, GREY, Some(F24))?;
     room(b, flush)?;
     let slider = b.create(Class::Slider, body)?;
@@ -932,8 +945,9 @@ pub fn show_state(b: &mut Batch, s: &Screen, playing: bool) -> Result<(), LvErro
     Ok(())
 }
 
-/// The title's box: wide enough for about twenty characters of the heading face.
-pub const TITLE_BOX: i32 = 380;
+/// The title's box: wide enough for about eighteen characters of the heading face, and narrow enough that its ends
+/// stay clear of the loader's status bar, which sits centred at the top of every app and cannot be switched off.
+pub const TITLE_BOX: i32 = 340;
 /// A rough advance for one character of F36. Only used to decide whether the title has to scroll and how far the
 /// marquee travels: a title this underestimates is ellipsised, one it overestimates scrolls a little and repeats.
 const TITLE_CHAR: i32 = 20;
@@ -1040,10 +1054,6 @@ pub fn show_queue(b: &mut Batch, s: &Screen, m: &Model) -> Result<(), LvError> {
 
 pub fn show_title(b: &mut Batch, s: &Screen, m: &Model) -> Result<(), LvError> {
     b.text(s.title, m.list_title())
-}
-
-pub fn show_clock(b: &mut Batch, s: &Screen, text: &str) -> Result<(), LvError> {
-    if s.clock == ROOT { Ok(()) } else { b.text(s.clock, text) }
 }
 
 /// True when `handle` is one of the screen's clickable rows.
@@ -1183,7 +1193,7 @@ mod tests {
                     Kind::Home => home(b, &mut |b| l.flush(b)).unwrap(),
                     Kind::Browse => browse(b, &mut |b| l.flush(b), &m).unwrap(),
                     Kind::List => list(b, &mut |b| l.flush(b), &m).unwrap(),
-                    Kind::Controller => controller(b, &mut |b| l.flush(b), &m, text).unwrap(),
+                    Kind::Controller => controller(b, &mut |b| l.flush(b), &m).unwrap(),
                     Kind::Queue => queue(b, &mut |b| l.flush(b), &m).unwrap(),
                     Kind::Volume => volume(b, &mut |b| l.flush(b), 8).unwrap(),
                     Kind::Search => search(b, &mut |b| l.flush(b), "song").unwrap(),
@@ -1226,7 +1236,7 @@ mod tests {
             batch.clear();
             Ok(())
         };
-        let s = controller(&mut b, &mut flush, &m, "12:00").unwrap();
+        let s = controller(&mut b, &mut flush, &m).unwrap();
         assert_eq!(s.row_count, 0);
         assert_eq!(s.queue_count, 0);
         assert_ne!(s.queue_btn, ROOT);
