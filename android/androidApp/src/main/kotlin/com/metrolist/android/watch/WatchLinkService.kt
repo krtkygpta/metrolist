@@ -19,6 +19,7 @@ import android.content.pm.ServiceInfo
 import android.media.AudioDeviceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -54,13 +55,16 @@ import org.koin.mp.KoinPlatform
 import kotlin.math.roundToInt
 
 /**
- * Holds the watch link while Settings → Watch is on.
+ * Holds the watch link while Settings → Watch is on, but only while it is needed.
  *
  * The phone stays the only YouTube Music client: the watch names a node and an item and this service answers with
  * names, colours and play state, and applies transport, like and volume commands to the app's own player.
  *
- * A connected-device foreground service keeps the GATT link alive while the app is backgrounded. It never runs while
- * the switch is off.
+ * A connected-device foreground service keeps the GATT link alive while the app is backgrounded. A link that stays
+ * up all the time keeps the watch's radio answering connection events all day and costs both batteries, so the link
+ * is held only while something uses it: songs are playing, the user is in Metrolist itself, or they picked the watch
+ * as the output. Otherwise it is dropped and the next start brings it back - the watch asks for it again with a
+ * hello, so a link dropped between two watch frames costs a reconnect and nothing else.
  */
 class WatchLinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -73,6 +77,7 @@ class WatchLinkService : Service() {
     private var content: WatchContent? = null
     private var kinds: Map<Int, Kind> = emptyMap()
     private var connectJob: Job? = null
+    private var linkJob: Job? = null
     private var installJob: Job? = null
     private var searchJob: Job? = null
     private var installRequest: WatchInstallTarget? = null
@@ -81,7 +86,12 @@ class WatchLinkService : Service() {
     private val outputs by lazy { WatchOutputs(this) }
 
     /** The phone's player into the watch's speaker, while the watch is the output. */
-    private val stream by lazy { WatchStream({ frame -> channel?.submit(frame) == true }, ::streamStopped) }
+    private val stream by lazy {
+        WatchStream(
+            send = { frame -> channel?.send(frame).let { it != null && it >= 0 } },
+            onStopped = ::streamStopped,
+        )
+    }
 
     /** The stream ended without being asked to (a dead link): the phone's own sink was muted for it, so undo that. */
     private fun streamStopped() {
@@ -106,6 +116,18 @@ class WatchLinkService : Service() {
     private var lastNow: WatchProtocol.NowPlaying? = null
 
     private var lastNowAt = 0L
+
+    /** Metrolist itself is on screen: the watch link is held for it. */
+    @Volatile
+    private var onScreen = false
+
+    /** Test connection (or an install) keeps the link up until this time, even with nothing playing. */
+    @Volatile
+    private var forcedUntil = 0L
+
+    /** The connected-device notification is up; `startForeground` is only needed once per foreground spell. */
+    @Volatile
+    private var inForeground = false
 
     @Volatile
     private var channel: WatchChannel? = null
@@ -164,6 +186,12 @@ class WatchLinkService : Service() {
             ACTION_RECONNECT -> reconnect()
             ACTION_INSTALL -> requestInstall(WatchInstallTarget.APP)
             ACTION_INSTALL_LOADER -> requestInstall(WatchInstallTarget.LOADER)
+            ACTION_VISIBLE -> {
+                onScreen = intent.getBooleanExtra(EXTRA_VISIBLE, true)
+                start()
+                // Nothing needs the link any more (a short visit with nothing playing): the loop parks it.
+                return START_STICKY
+            }
             else -> start()
         }
         return START_STICKY
@@ -174,9 +202,58 @@ class WatchLinkService : Service() {
             stopSelf()
             return
         }
+        // A started service must enter the foreground once, even when the link is parked right after.
         startInForeground()
-        if (connectJob?.isActive == true) return
-        connectJob = scope.launch { runLink() }
+        if (linkJob == null) linkJob = scope.launch { followLink() }
+    }
+
+    /**
+     * Holds the link only while [linkWanted] is true: the switch is on and there is something to serve (playing
+     * songs, the app on screen, the watch as the output, a recent watch session, an install or a test). Between two
+     * uses it drops the link and leaves the foreground; the loop stays to bring it back.
+     */
+    private suspend fun followLink() {
+        while (currentCoroutineContext().isActive) {
+            if (linkWanted()) {
+                if (connectJob?.isActive != true) connectJob = scope.launch { runLink() }
+                // Wakes at once when playback stops; the timeout covers the slower reasons (the app leaving the
+                // screen, the watch going quiet, the test running out), which the next check notices.
+                withTimeoutOrNull(LINK_POLL_MS) { player.isPlaying.first { !it } }
+                continue
+            }
+            connectJob?.cancel()
+            connectJob = null
+            park()
+            withTimeoutOrNull(LINK_POLL_MS) { player.isPlaying.first { it } }
+        }
+    }
+
+    private fun linkWanted(): Boolean {
+        if (!WatchSettings.enabled(this)) return false
+        if (player.isPlaying.value || onScreen || watchSelected) return true
+        // The user asked for the link itself: an install, or Test connection.
+        if (installRequest != null || installJob?.isActive == true) return true
+        if (SystemClock.elapsedRealtime() < forcedUntil) return true
+        // A watch app that is being used: its frames keep coming while the user browses, so a pause does not cut
+        // the session off under them.
+        return System.currentTimeMillis() - WatchLinkState.status.value.lastFrameAt < WATCH_IDLE_MS
+    }
+
+    /** Nothing needs the link: drop it and leave the foreground, keeping the switch on for the next start. */
+    private fun park() {
+        installJob?.cancel()
+        installJob = null
+        channel?.let { runCatching { it.close() } }
+        channel = null
+        book.clear()
+        WatchLinkState.update { WatchLinkStatus(enabled = true, phase = WatchLinkPhase.STANDBY) }
+        inForeground = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
     }
 
     private fun reconnect() {
@@ -187,6 +264,7 @@ class WatchLinkService : Service() {
         installRequest = null
         channel?.let { runCatching { it.close() } }
         channel = null
+        forcedUntil = SystemClock.elapsedRealtime() + TEST_HOLD_MS
         start()
     }
 
@@ -202,6 +280,7 @@ class WatchLinkService : Service() {
         channel = null
         book.clear()
         WatchLinkState.reset()
+        inForeground = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -333,8 +412,10 @@ class WatchLinkService : Service() {
             // While audio flows the block frames themselves flush the watch's own frames (the stub drains after every
             // host frame, and the loader kicks it as soon as the app sends), so this poll is only for an idle link.
             // A PING during the stream is worse than useless: it is a frame on the same characteristic, and a block
-            // whose write it got in the way of is 30 ms of the song the watch never plays.
-            if (stream.running) continue
+            // whose write it got in the way of is 30 ms of the song the watch never plays. The one exception is a
+            // stream with nothing to hand over: the watch's own frames (a stop, the crown) can only arrive on a frame
+            // from here, so without this PING they would wait for the next block.
+            if (stream.running && !stream.idle()) continue
             runCatching { link.ping() }
                 .onFailure { Log.w(TAG, "watch event poll failed", it) }
         }
@@ -399,8 +480,6 @@ class WatchLinkService : Service() {
 
                 is WatchProtocol.Command.SelectOutput -> selectOutput(link, command.id)
 
-                is WatchProtocol.Command.Credit -> stream.credit(command.next, command.room)
-
                 WatchProtocol.Command.Ready -> stream.ready()
 
                 is WatchProtocol.Command.WatchVolume -> stream.volume = command.level / 100f
@@ -416,7 +495,6 @@ class WatchLinkService : Service() {
                 command !is WatchProtocol.Command.Queue &&
                 command !is WatchProtocol.Command.Search &&
                 command !is WatchProtocol.Command.Outputs &&
-                command !is WatchProtocol.Command.Credit &&
                 command !is WatchProtocol.Command.Ready &&
                 command !is WatchProtocol.Command.WatchVolume &&
                 command !is WatchProtocol.Command.StreamLeave
@@ -1083,6 +1161,9 @@ class WatchLinkService : Service() {
     }
 
     private fun startInForeground() {
+        // start() runs again on every visible or playing change; the notification is already up then.
+        if (inForeground) return
+        inForeground = true
         val notification: Notification =
             NotificationCompat
                 .Builder(this, CHANNEL_ID)
@@ -1131,11 +1212,22 @@ class WatchLinkService : Service() {
         private const val ACTION_RECONNECT = "com.metrolist.music.action.WATCH_LINK_RECONNECT"
         private const val ACTION_INSTALL = "com.metrolist.music.action.WATCH_LINK_INSTALL"
         private const val ACTION_INSTALL_LOADER = "com.metrolist.music.action.WATCH_LINK_INSTALL_LOADER"
+        private const val ACTION_VISIBLE = "com.metrolist.music.action.WATCH_LINK_VISIBLE"
+        private const val EXTRA_VISIBLE = "visible"
+
+        /** How long the loop sleeps when nothing can wake it sooner. */
+        private const val LINK_POLL_MS = 5_000L
+
+        /** A watch app that sent nothing for this long is not being used: the link may park again. */
+        private const val WATCH_IDLE_MS = 60_000L
+
+        /** How long Test connection keeps the link up with nothing playing. */
+        private const val TEST_HOLD_MS = 60_000L
 
         /** Turns the switch on and starts holding the link. */
         fun start(context: Context) {
             WatchSettings.setEnabled(context, true)
-            WatchLinkState.update { it.copy(phase = WatchLinkPhase.CONNECTING, detail = null) }
+            WatchLinkState.update { it.copy(enabled = true, phase = WatchLinkPhase.CONNECTING, detail = null) }
             intent(context, ACTION_START)
         }
 
@@ -1153,6 +1245,24 @@ class WatchLinkService : Service() {
                 return
             }
             intent(context, ACTION_RECONNECT)
+        }
+
+        /**
+         * Metrolist itself is on screen (or left it): the link is held while it is, so the watch app gets an
+         * answer the moment its user opens it, and is dropped again when the app is closed with nothing playing.
+         */
+        fun visible(
+            context: Context,
+            shown: Boolean,
+        ) {
+            if (!WatchSettings.enabled(context)) return
+            val service = Intent(context, WatchLinkService::class.java).setAction(ACTION_VISIBLE).putExtra(EXTRA_VISIBLE, shown)
+            // Leaving the screen is sent from onStop, where a foreground-service start would be refused or crash.
+            if (shown) {
+                ContextCompat.startForegroundService(context, service)
+            } else {
+                runCatching { context.startService(service) }
+            }
         }
 
         /** Starts or queues an install of the bundled Metrolist watch package from Settings → Watch. */

@@ -53,6 +53,9 @@ internal enum class WatchInstallTarget {
 
 internal enum class WatchLinkPhase {
     OFF,
+
+    /** On, but the link is parked until something needs it (songs playing, the app on screen). */
+    STANDBY,
     CONNECTING,
     CONNECTED,
     WAITING_FOR_WATCH,
@@ -61,6 +64,8 @@ internal enum class WatchLinkPhase {
 }
 
 internal data class WatchLinkStatus(
+    /** Settings → Watch's switch. Kept apart from the phase, which drops to STANDBY while the link is parked. */
+    val enabled: Boolean = false,
     val phase: WatchLinkPhase = WatchLinkPhase.OFF,
     val deviceName: String? = null,
     /** A short technical reason for the Settings screen; never a frame, a key or a track URL. */

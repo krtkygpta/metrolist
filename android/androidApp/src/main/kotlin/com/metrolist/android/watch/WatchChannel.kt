@@ -65,8 +65,16 @@ internal class WatchChannel(
     /** The status of each app message the watch took, in the order the frames went out. */
     private val msgStatus = Channel<Int>(Channel.UNLIMITED)
 
-    /** Messages waiting for the wire, in the order their callers submitted them. */
-    private val outbox = Channel<Outgoing>(OUTBOX)
+    /**
+     * Messages waiting for the wire, in the order their callers submitted them - except a repair, which goes in at
+     * the front. A block whose frame never got an answer is one the watch is holding a hole open for: at the front it
+     * reaches the watch while that hole is still open and the block plays; at the back it arrives after the blocks
+     * behind it, and by then the watch has given the hole up and skipped that much of the song.
+     */
+    private val pending = ArrayDeque<Outgoing>()
+
+    /** Wakes the writer for [pending]; conflated, because it only has to say that something is there. */
+    private val pendingSignal = Channel<Unit>(Channel.CONFLATED)
 
     /**
      * The frames written and not answered yet, oldest first: the stub answers every `MSG` it took with one status, in
@@ -99,14 +107,9 @@ internal class WatchChannel(
     private class Outgoing(
         val sealed: ByteArray,
         val done: CompletableDeferred<Int>,
-        /** The stream's frames go again when the stub refused one; a request/reply exchange is retried by its caller. */
-        val retry: Boolean,
     ) {
         /** When this frame went out: a status that never comes must not hold the window shut for good. */
         var at: Long = 0L
-
-        /** How many refusals it has come back from. */
-        var tries: Int = 0
 
         /** Its place in the window was given back with no answer: its status still has to be eaten when it comes. */
         var forgiven: Boolean = false
@@ -361,24 +364,22 @@ internal class WatchChannel(
     /**
      * One message to the running watch app; the firmware status code, or -1 when the link could not take it.
      *
-     * Up to [WINDOW] messages may be unanswered at once, so a stream runs at the link's speed instead of one frame per
-     * round trip: stop-and-wait carried 0.68x of what the watch plays (`docs/speaker-tuning.md`). A frame the stub
-     * refused (FULL, PAUSED) goes again with a backoff; a wait with no answer is the same as a lost frame, and the
-     * caller's `seq` decides what that costs. Nothing here throws for a link problem: the caller streams audio and
-     * cannot do anything with an exception.
+     * One frame at a time, each waiting for its status, as Watch Menu 2's host sends its stream: a busy inbox
+     * (FULL, PAUSED) is waited out and the frame goes again. More frames in flight only pile up in a stub that keeps
+     * four, and the queue behind them is what makes a stream drift away from the song.
      */
     suspend fun send(data: ByteArray): Int {
+        require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
         var pause = 20L
-        var status = -1
         repeat(ATTEMPTS) { attempt ->
-            status = deliver(data)
-            if (status >= 0 && status != FirmwareChannel.STATUS_FULL && status != STATUS_PAUSED) return status
+            val status = deliver(data)
+            if (status == FirmwareChannel.STATUS_OK) return status
             if (attempt < ATTEMPTS - 1) {
                 delay(pause)
-                pause = (pause * 2).coerceAtMost(400)
+                pause = (pause * 2).coerceAtMost(500L)
             }
         }
-        return status
+        return -1
     }
 
     /**
@@ -391,7 +392,20 @@ internal class WatchChannel(
         val k = key ?: return false
         if (!connected) return false
         val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
-        return outbox.trySend(Outgoing(sealed, CompletableDeferred(), retry = true)).isSuccess
+        return enqueue(Outgoing(sealed, CompletableDeferred()), front = false)
+    }
+
+    /** One frame into [pending] - at the front when it repairs a hole; false when the queue is full. */
+    private fun enqueue(
+        out: Outgoing,
+        front: Boolean,
+    ): Boolean {
+        synchronized(pending) {
+            if (pending.size >= OUTBOX) return false
+            if (front) pending.addFirst(out) else pending.addLast(out)
+        }
+        pendingSignal.trySend(Unit)
+        return true
     }
 
     /** One `MSG` frame on the wire, and the status the stub answered it with. */
@@ -400,20 +414,22 @@ internal class WatchChannel(
         val k = key ?: return -1
         val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
         val done = CompletableDeferred<Int>()
-        if (!outbox.trySend(Outgoing(sealed, done, retry = false)).isSuccess) return -1
+        if (!enqueue(Outgoing(sealed, done), front = false)) return -1
         return withTimeoutOrNull(MSG_REPLY_MS) { done.await() } ?: -1
     }
 
     /**
-     * Writes the outbox one frame at a time, in submission order, and never waits for the answer: that is why the
-     * frames cannot overtake each other. The window is what stops a fifth from arriving at a stub that drops it.
+     * Writes the queue one frame at a time, in submission order - a repair first - and never waits for the answer:
+     * that is why the frames cannot overtake each other. The window is what stops a fifth from arriving at a stub
+     * that drops it.
      *
      * A frame whose write does not start is written again, never given up: the stack refuses a write while another GATT
      * operation is in flight (a PING, a reply), and dropping the frame there cost the song one block - which is what
      * the stutter was, one hole every time a PING went out.
      */
     private suspend fun pump() {
-        for (out in outbox) {
+        while (true) {
+            val out = nextPending() ?: break
             while (true) {
                 while (!takeFlight()) delay(2)
                 if (writeFrame(out.sealed, out)) break
@@ -426,6 +442,16 @@ internal class WatchChannel(
                 delay(WRITE_BACKOFF_MS)
             }
         }
+    }
+
+    /** The frame to write next, repairs first; null once the link is gone. */
+    private suspend fun nextPending(): Outgoing? {
+        while (connected) {
+            synchronized(pending) { pending.removeFirstOrNull() }?.let { return it }
+            // Ends with the pump job: `close` sets `connected` and cancels it.
+            pendingSignal.receive()
+        }
+        return null
     }
 
     /** One of the [WINDOW] places, or false while they are all taken. */
@@ -445,14 +471,9 @@ internal class WatchChannel(
             if (oldest.forgiven || System.nanoTime() - oldest.at < FLIGHT_NS || forgiven >= WINDOW) return false
             oldest.forgiven = true
             forgiven++
-            // A block whose status never came is sent once more, as a new frame: the watch's ring keeps a block under
-            // its `seq` and ignores the copy, so a resend costs one frame and can repair the 30 ms hole it would
-            // otherwise leave. Bounded, or a link that answers nothing would double the traffic for ever.
-            if (oldest.retry && oldest.tries < REFUSALS) {
-                val again = Outgoing(oldest.sealed, CompletableDeferred(), retry = true)
-                again.tries = oldest.tries + 1
-                outbox.trySend(again)
-            }
+            // No resend: the stream is sent at the speed the player makes it, as Watch Music does, and the watch's
+            // ring plays whatever arrives in order. A copy of a block would race the blocks behind it on a link that
+            // has no room to spare.
         }
         Log.w(TAG, "no answer for ${FLIGHT_MS}ms: one frame given back")
         return true
@@ -474,15 +495,8 @@ internal class WatchChannel(
                 } ?: continue
             if (out.done.isCompleted) continue
             out.done.complete(status)
-            // FULL and PAUSED are answers the stub gives without taking the message: the frame goes again, behind
-            // the ones already waiting. The watch's ring keeps the block when it still has room for it.
-            if (out.retry &&
-                (status == FirmwareChannel.STATUS_FULL || status == STATUS_PAUSED) &&
-                out.tries < REFUSALS
-            ) {
-                out.tries++
-                outbox.trySend(out)
-            }
+            // A refused frame is not sent again either: Watch Music does not, and every resend is one more frame on
+            // a link that already runs at its limit. The watch's ring skips the hole and the song goes on.
         }
     }
 
@@ -547,7 +561,8 @@ internal class WatchChannel(
             while (true) (waiters.removeFirstOrNull() ?: break).done.complete(-1)
             forgiven = 0
         }
-        outbox.close()
+        synchronized(pending) { pending.clear() }
+        pendingSignal.trySend(Unit)
         msgStatus.close()
         gatt?.let {
             runCatching { it.disconnect() }
@@ -573,9 +588,6 @@ internal class WatchChannel(
         private const val FLIGHT_MS = 300L
 
         private const val FLIGHT_NS = FLIGHT_MS * 1_000_000
-
-        /** Times a frame the stub refused goes again before it is given up on. */
-        private const val REFUSALS = 2
 
         /** How long a frame whose write the stack would not start waits before it is written again. */
         private const val WRITE_BACKOFF_MS = 4L

@@ -800,7 +800,7 @@ mod device {
             let now = self.now();
             // The sound first: it is the only thing here with a deadline. Everything below can wait a tick; a loader
             // that is handed no samples plays nothing.
-            self.aud.tick(self.api, now);
+            self.aud.pump(self.api);
             // A paused song has nothing to send: opening the speaker for it would only keep the panel lit and the
             // link busy with frames that carry no sound.
             if !self.aud.is_open()
@@ -879,9 +879,10 @@ mod device {
             let now = self.now();
             let mut w = IDLE_MS;
             if self.aud.is_open() {
-                // The loader drains a 30 ms block every 30 ms and the ring has to hand it the next one: waking only
-                // for the 250 ms credit left the queue with nothing to play between them.
-                w = w.min(audio::TICK_MS);
+                // The loader drains a 30 ms block every 30 ms and the ring has to hand it the next one: a block that
+                // is handed over late is a gap in the sound. With nothing waiting, the next block is a message and
+                // wakes the loop by itself.
+                w = w.min(if self.aud.waiting() { audio::PUMP_MS } else { IDLE_MS });
             }
             if !self.heard && self.needs_phone() {
                 w = w.min((self.next_hello.wrapping_sub(now) as i32).max(0) as u32);

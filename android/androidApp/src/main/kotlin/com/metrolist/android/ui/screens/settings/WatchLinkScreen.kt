@@ -17,11 +17,15 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.metrolist.shared.ui.components.AlertDialog
 import com.metrolist.android.watch.WatchInstallTarget
 import com.metrolist.android.watch.WatchLinkPhase
@@ -63,8 +67,23 @@ fun WatchLinkScreen(onNavigateBack: () -> Unit) {
     var enabled by remember { mutableStateOf(WatchSettings.enabled(context)) }
     var confirmLoader by remember { mutableStateOf(false) }
 
-    LaunchedEffect(status.phase) {
-        if (status.phase == WatchLinkPhase.OFF) enabled = WatchSettings.enabled(context)
+    LaunchedEffect(status) {
+        enabled = status.enabled
+    }
+
+    // The link is held only while the app is on screen (or songs play): say so while it is.
+    val shown = LocalLifecycleOwner.current
+    DisposableEffect(shown) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_START -> WatchLinkService.visible(context, true)
+                    Lifecycle.Event.ON_STOP -> WatchLinkService.visible(context, false)
+                    else -> {}
+                }
+            }
+        shown.lifecycle.addObserver(observer)
+        onDispose { shown.lifecycle.removeObserver(observer) }
     }
 
     val permission =
@@ -137,7 +156,13 @@ fun WatchLinkScreen(onNavigateBack: () -> Unit) {
                 listOf(
                     switchSettingsItem(
                         title = stringResource(Res.string.watch_link_connect),
-                        description = statusText(status),
+                        description =
+                            if (enabled && status.phase == WatchLinkPhase.STANDBY) {
+                                // Parked: on, but connected only while something uses it (saves both batteries).
+                                "On · connects while music plays or Metrolist is open"
+                            } else {
+                                statusText(status)
+                            },
                         checked = enabled,
                         onCheckedChange = { on -> if (on) enableLink() else disableLink() },
                     ),
@@ -172,6 +197,7 @@ fun WatchLinkScreen(onNavigateBack: () -> Unit) {
 private fun statusText(status: WatchLinkStatus): String =
     when (status.phase) {
         WatchLinkPhase.OFF -> stringResource(Res.string.watch_link_off)
+        WatchLinkPhase.STANDBY -> stringResource(Res.string.watch_link_off)
         WatchLinkPhase.CONNECTING -> stringResource(Res.string.watch_link_connecting)
         WatchLinkPhase.CONNECTED -> stringResource(Res.string.watch_link_connected)
         WatchLinkPhase.WAITING_FOR_WATCH -> stringResource(Res.string.watch_link_waiting)

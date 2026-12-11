@@ -267,7 +267,6 @@ class WatchProtocolTest {
 
         assertEquals(WatchProtocol.Command.Outputs, WatchProtocol.parse("M1y".toByteArray()))
         assertEquals(WatchProtocol.Command.SelectOutput(250), WatchProtocol.parse(byteArrayOf(77, 49, 121, 250.toByte())))
-        assertEquals(WatchProtocol.Command.Credit(0x0102, 5), WatchProtocol.parse(byteArrayOf(77, 49, 70, 2, 1, 5)))
         assertEquals(WatchProtocol.Command.Ready, WatchProtocol.parse("M1R".toByteArray()))
         assertEquals(WatchProtocol.Command.WatchVolume(40), WatchProtocol.parse(byteArrayOf(77, 49, 86, 40)))
         assertEquals(WatchProtocol.Command.StreamLeave, WatchProtocol.parse("M1s".toByteArray()))

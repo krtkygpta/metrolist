@@ -90,8 +90,7 @@ internal object WatchProtocol {
     /** Where the sound plays: the watch asks for the list, then names one. */
     private val OUTPUTS_REQ = 'y'.code.toByte()
 
-    /** The stream to the watch's own speaker: its credit, its readiness, its volume, its goodbye. */
-    private val CREDIT = 'F'.code.toByte()
+    /** The stream to the watch's own speaker: its readiness, its volume, its goodbye. */
     private val READY = 'R'.code.toByte()
     private val WATCH_VOLUME = 'V'.code.toByte()
     private val STREAM_LEAVE = 's'.code.toByte()
@@ -179,9 +178,6 @@ internal object WatchProtocol {
 
         /** Play on output `id` (an `O` id). */
         data class SelectOutput(val id: Int) : Command
-
-        /** The watch's speaker took block `next` and has room for `room` more: send them. */
-        data class Credit(val next: Int, val room: Int) : Command
 
         /** The watch opened its speaker and wants blocks. */
         data object Ready : Command
@@ -477,13 +473,6 @@ internal object WatchProtocol {
                     3 -> Command.Outputs
                     4 -> Command.SelectOutput(message[3].u8())
                     else -> null
-                }
-
-            CREDIT ->
-                if (message.size == 6) {
-                    Command.Credit(message[3].u8() or (message[4].u8() shl 8), message[5].u8())
-                } else {
-                    null
                 }
 
             READY -> if (message.size == 3) Command.Ready else null

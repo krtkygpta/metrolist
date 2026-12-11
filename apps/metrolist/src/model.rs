@@ -91,9 +91,6 @@ pub const OUTPUTS: u8 = b'O';
 /// Where the sound plays: ask for the list (`y`), then ask for one of its ids (`y id`).
 pub const OUTPUTS_REQ: u8 = b'y';
 
-/// Streaming credit: the next ADPCM block the watch wants and how many still fit the loader's queue.
-pub const CREDIT: u8 = b'F';
-
 /// The watch's speaker is open: send blocks.
 pub const READY: u8 = b'R';
 
@@ -460,12 +457,6 @@ impl Model {
     /// Ask the phone for the sound on `id`'s device (`O`'s ids).
     pub fn select_output_frame(id: u8) -> [u8; 4] {
         [b'M', b'1', OUTPUTS_REQ, id]
-    }
-
-    /// Streaming credit: the next ADPCM block the watch wants and how many fit behind it.
-    pub fn credit_frame(next: u16, room: u8) -> [u8; 6] {
-        let [lo, hi] = next.to_le_bytes();
-        [b'M', b'1', CREDIT, lo, hi, room]
     }
 
     /// The watch's speaker is open: send blocks.

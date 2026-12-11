@@ -1,32 +1,23 @@
 //! The watch as the phone's speaker: IMA ADPCM blocks on the app channel, played through the loader's audio record
 //! (`docs/abi-1.4.md`, "Audio", in the pinned SDK).
 //!
-//! What the phone sends (`M1o`, `M1a`, `M1v`, `M1c`; `model.rs` has the frames):
+//! # The algorithm
 //!
-//! - `o rate up`: open the speaker for `rate` kHz. The phone sends 8 kHz with `up = 0`: 6.1 KiB/s of ADPCM fits a
-//!   real BLE link with room to spare, and a 30 ms block fills the loader's 6 KiB queue with twice the time a 16 kHz
-//!   one does.
-//! - `a seq block`: one ADPCM block: 3 header bytes (predictor i16, index), then 4-bit codes, 122 of them at most.
-//! - `v percent`, `c` stop.
+//! This is the algorithm of the Watch Music app that streams the same phone to the same watch without a stutter
+//! (`fmctools/apps`, `apps/watch-music`, `spk_data` / `spk_pump`). It has three parts, and nothing else:
 //!
-//! What the watch sends back: `F next room` - the block it plays next and how many more it can take - so the phone
-//! sends only what fits. `R` says the speaker is open.
+//! - **No flow control.** The phone sends one block every 30 ms and never waits for an answer. It taps its own player,
+//!   so it produces at 1x and cannot outrun the link. A credit frame per block only took a frame back for every block
+//!   forward, and the frames it did not get were the blocks that played late.
+//! - **Arrival order, never a reorder.** A block goes into the ring where it lands and plays in that order. A block
+//!   that arrives late is played late; it is never skipped, so there is no hole to hear. A block that arrives when the
+//!   ring is full is dropped, because the ring is already as far ahead as it can be.
+//! - **A deep prime.** The speaker starts only when [`PREBUF`] blocks are here: 5 s. The phone cannot fill the ring
+//!   faster than the watch empties it, so what is here when the sound starts is the buffer the stream keeps for the
+//!   whole song. After the ring ran dry the speaker waits for [`PREBUF_AGAIN`] blocks before it goes on.
 //!
-//! # Why the ring
-//!
-//! Writing every block straight into the loader made the loader's queue the whole buffer, and a link that arrives
-//! late or out of order is a hole in it. The app therefore holds [`RING`] blocks of its own: a block is stored by
-//! `seq`, played only when it is the next one, and a block that is late gets [`GAP_MS`] to turn up before the ones
-//! behind it go anyway. The phone is told about the ring's free slots plus what the loader already holds - the whole
-//! pipeline's room - so the ring fills to its lip: about 3 s of sound stands between the phone and the speaker.
-//!
-//! # How much is held, and why
-//!
-//! The SDK's own player (`sdk/examples/ytmusic`) keeps 320 compressed blocks, 7 s, before it plays a note: it has the
-//! file on the phone and encodes it many times faster than real time. This app has a live tap instead - the phone's
-//! player as it plays - so it cannot get ahead by more than the sound it has already produced. What it can do is start
-//! late: [`PREBUF`] blocks are in hand before the first write, and the ring is big enough that the phone is never
-//! pushed back to a nearly empty buffer by a burst of slow link time.
+//! The loop pumps every [`PUMP_MS`] while blocks wait, and keeps the half-written block between calls, so a loader
+//! queue that fills mid-block costs a few milliseconds instead of the rest of that block.
 //!
 //! Nothing here may use the stack for samples: `audio_write` and `adpcm::decode_block` only take buffers inside the
 //! app block, so every sample buffer is a `static mut`, and so is the PCM chunk handed to the loader.
@@ -37,7 +28,7 @@ use cmf_wp2_app::{adpcm, Api};
 /// The rate the phone asks for: the watch plays 16 kHz and receives 2/3 of it when the link is slow.
 pub const PLAY_KHZ: u8 = 16;
 /// Codes in a block the phone sends: 119 code bytes, 3 header bytes and the 5-byte frame make its 128-byte limit.
-/// 238 samples at 8 kHz, 29.75 ms - the block length has to be the phone's, or the two count the queue differently.
+/// 238 samples at 8 kHz, 29.75 ms - the block length has to be the phone's, or the two count the ring differently.
 pub const BLOCK_CODES: usize = 119;
 /// The widest block a host may send (the full IMA width), so the sample and ring buffers have room for one.
 const MAX_CODES: usize = 122;
@@ -45,30 +36,24 @@ const MAX_CODES: usize = 122;
 const BLOCK_SAMPLES: usize = MAX_CODES * 2;
 /// The most samples one block makes after the 2 -> 3 interpolation.
 const OUT_SAMPLES: usize = BLOCK_SAMPLES * 3 / 2 + 4;
-/// The loader's queue, in bytes (`docs/abi-1.4.md`, "Audio").
-const QUEUE_BYTES: i32 = 6144;
-/// How often the credit goes out while nothing is being written, so a stalled stream starts again.
-pub const CREDIT_MS: u32 = 250;
-/// The least time between two credits. A credit per block cost the link a frame back for every block forward, and the
-/// app channel carried both directions over one connection: a block every 30 ms and an answer every 30 ms is twice the
-/// frames the stream needs, and the frames it does not get are the blocks it plays late.
-const CREDIT_GAP_MS: u32 = 90;
-/// How often the app wakes while the speaker is open: the loader drains every 30 ms and the ring has to follow it.
-pub const TICK_MS: u32 = 40;
 
-/// Blocks the app holds. At the 8 kHz link one is 30 ms, so the ring is 2.9 s: the buffer has to carry a link stall,
-/// because the phone's tap produces at 1x and cannot refill what a stall emptied.
-const RING: usize = 96;
-/// A block as it comes off the wire: 3 header bytes and at most 122 codes, with a byte to spare.
-const MAX_BLOCK: usize = 3 + MAX_CODES + 1;
-/// Blocks that have to be waiting before the speaker starts: 240 ms. A phone that taps its own player produces at 1x,
-/// so whatever this is, it is also the delay between the song and the watch - one buffer deep cost a second and a half
-/// of silence and did not stop the clicks, because the clicks were never a starved buffer (they were blocks given up
-/// on). The ring is deep enough to hold a burst; the stream starts as soon as it has sound.
-const PREBUF: u32 = 8;
+/// How often the app wakes while blocks wait for the speaker: the loader drains a block every 30 ms, and a block that
+/// is handed over late is a gap in the sound.
+pub const PUMP_MS: u32 = 8;
+
+/// Blocks the app holds: 184 at 29.75 ms is 5.5 s - the ring size that played well on the watch.
+const RING: usize = 184;
+/// Blocks that have to be here before the speaker starts: 170, 5.06 s. This is the whole defence against a stutter,
+/// and it is also the delay between the song and the watch.
+const PREBUF: usize = 170;
+/// Blocks that have to be here after the ring ran dry: three quarters of the first prime, the ratio Watch Music uses.
+const PREBUF_AGAIN: usize = PREBUF * 3 / 4;
 /// A phone that stops filling the ring (the end of a song, a stall) still gets sound after this long, with whatever
 /// arrived - a watch that waited for a full [`PREBUF`] from a phone that never fills it would stay silent for good.
-const START_MS: u32 = 400;
+const START_MS: u32 = 8000;
+
+/// A block as it comes off the wire: 3 header bytes and at most 122 codes, with a byte to spare.
+const MAX_BLOCK: usize = 3 + MAX_CODES + 1;
 
 static mut RING_BUF: [[u8; MAX_BLOCK]; RING] = [[0; MAX_BLOCK]; RING];
 static mut RING_LEN: [u8; RING] = [0; RING];
@@ -120,114 +105,18 @@ const fn lowpass() -> [Biquad; 2] {
     ]
 }
 
-/// The blocks held for reordering, by the phone's own `seq`. No `Api` in here, so the rules are host-tested.
-struct Ring {
-    /// The block that plays next.
-    next: u16,
-    /// The buffer slot `next` sits in. The blocks' bytes rotate with the head, so `RING_BUF[0]` is only the head
-    /// while nothing has played yet.
-    head: usize,
-    /// Bit `i` set: slot `i` holds block `next + i`. A `u128` and not a `u32`: the ring is wider than 32 blocks.
-    present: u128,
-    /// One past the highest slot in use.
-    high: u32,
-}
-
-impl Ring {
-    const fn new() -> Ring {
-        Ring { next: 0, head: 0, present: 0, high: 0 }
-    }
-
-    /// The buffer slot that holds logical slot `slot`: the data moves on with `next`, the bits do not.
-    fn at(&self, slot: usize) -> usize {
-        (self.head + slot) % RING
-    }
-
-    fn reset(&mut self) {
-        *self = Ring::new();
-    }
-
-    /// Where block `seq` belongs, or `None` when it is already played, already here, or past the ring.
-    fn slot(&self, seq: u16) -> Option<usize> {
-        let d = seq.wrapping_sub(self.next) as i16;
-        if d < 0 || d as usize >= RING {
-            return None;
-        }
-        let slot = d as usize;
-        if self.present & (1u128 << slot) != 0 {
-            return None;
-        }
-        Some(slot)
-    }
-
-    fn put(&mut self, slot: usize) {
-        self.present |= 1u128 << slot;
-        self.high = self.high.max(slot as u32 + 1);
-    }
-
-    /// Blocks waiting in the ring.
-    fn held(&self) -> u32 {
-        self.present.count_ones()
-    }
-
-    /// Free slots: how many blocks the phone may send on from the head.
-    fn room(&self) -> u32 {
-        RING as u32 - self.held()
-    }
-
-    /// The next block is here.
-    fn head(&self) -> bool {
-        self.present & 1 != 0
-    }
-
-    fn empty(&self) -> bool {
-        self.present == 0
-    }
-
-    /// Blocks from the head with no hole.
-    fn contiguous(&self) -> u32 {
-        (!self.present).trailing_zeros().min(RING as u32)
-    }
-
-    /// The head played: the next block is wanted.
-    fn advance(&mut self) {
-        if self.present & 1 == 0 {
-            return;
-        }
-        self.shift();
-    }
-
-    /// The head is not coming: play the ones behind it.
-    fn give_up(&mut self) {
-        if self.present == 0 {
-            return;
-        }
-        self.shift();
-    }
-
-    fn shift(&mut self) {
-        self.present = (self.present >> 1) & ((1u128 << RING) - 1);
-        self.next = self.next.wrapping_add(1);
-        self.head = (self.head + 1) % RING;
-        self.high = self.high.saturating_sub(1);
-    }
-
-    /// Blocks already played, for the log and the tests.
-    fn played(&self) -> u16 {
-        self.next
-    }
-}
-
 /// The stream's state. The loader starts the speaker at the first write and drains its own queue; the ring in front
 /// of it is what absorbs a link that runs late.
 pub struct Stream {
     open: bool,
-    /// When the credit last went out, for [`Stream::tick`].
-    reported: u32,
     /// The stream comes at 2/3 of the play rate and is interpolated.
     up: bool,
-    ring: Ring,
-    /// The loader is being fed: the prebuffer is full, or the phone stopped filling it.
+    /// The oldest block in the ring, and how many are in it.
+    head: usize,
+    count: usize,
+    /// Enough blocks came to start the sound.
+    primed: bool,
+    /// The sound started once already: after a dry spell it waits for [`PREBUF_AGAIN`] instead of [`PREBUF`].
     started: bool,
     /// When the ring started filling, so a phone that never fills it still gets sound.
     filling_from: u32,
@@ -238,25 +127,27 @@ pub struct Stream {
     hold: i16,
     /// `hold` is a real sample (the first block has nothing to carry).
     carried: bool,
-    /// The loader closed the speaker under the stream (a call, an alarm, the panel going dark): nothing more plays
-    /// until the app opens it again.
-    lost: bool,
+    /// The block being played: its PCM in `PCM`, and how many bytes of it the loader took.
+    pcm_len: usize,
+    pcm_off: usize,
 }
 
 impl Stream {
     pub const fn new() -> Stream {
         Stream {
             open: false,
-            reported: 0,
             up: false,
-            ring: Ring::new(),
+            head: 0,
+            count: 0,
+            primed: false,
             started: false,
             filling_from: 0,
             vol: 100,
             filter: lowpass(),
             hold: 0,
             carried: false,
-            lost: false,
+            pcm_len: 0,
+            pcm_off: 0,
         }
     }
 
@@ -264,23 +155,29 @@ impl Stream {
         self.open
     }
 
+    /// Blocks are waiting for the speaker: the loop has to wake for them.
+    pub fn waiting(&self) -> bool {
+        self.open && (self.count > 0 || self.pcm_off < self.pcm_len)
+    }
+
     /// The phone asked for the watch's speaker (`M1o rate up`).
     pub fn open(&mut self, api: &Api, rate_khz: u8, up: bool) {
         self.stop(api);
         self.open = api.audio_open(rate_khz) == 0;
         self.up = up;
-        self.ring.reset();
+        self.head = 0;
+        self.count = 0;
+        self.primed = false;
         self.started = false;
         self.filling_from = api.now().max(1);
-        self.reported = 0;
         self.hold = 0;
         self.carried = false;
-        self.lost = false;
+        self.pcm_len = 0;
+        self.pcm_off = 0;
         self.filter = lowpass();
         let _ = api.audio_volume(100);
         if self.open {
             api.send(&Model::ready_frame());
-            self.report(api);
         }
     }
 
@@ -289,8 +186,12 @@ impl Stream {
             let _ = api.audio_close();
         }
         self.open = false;
-        self.ring.reset();
+        self.head = 0;
+        self.count = 0;
+        self.primed = false;
         self.started = false;
+        self.pcm_len = 0;
+        self.pcm_off = 0;
     }
 
     pub fn set_volume(&mut self, percent: u8) {
@@ -301,109 +202,83 @@ impl Stream {
         self.vol
     }
 
-    /// One ADPCM block (`M1a seq block`). It goes into the ring by its `seq`; what plays now is the block that
-    /// follows the one just played, so a link that reorders frames no longer leaves a hole behind the late one.
-    pub fn block(&mut self, api: &Api, seq: u16, block: &[u8]) {
-        if !self.open || block.is_empty() {
+    /// One ADPCM block (`M1a seq block`). It goes into the ring where it lands and plays in that order: the `seq` is
+    /// not used for ordering, exactly as in Watch Music. A block that arrives when the ring is full is dropped - the
+    /// ring is already as far ahead of the speaker as it can be.
+    pub fn block(&mut self, api: &Api, _seq: u16, block: &[u8]) {
+        if !self.open || block.is_empty() || self.count >= RING {
             return;
         }
-        if let Some(slot) = self.ring.slot(seq) {
-            let at = self.ring.at(slot);
-            let len = block.len().min(MAX_BLOCK);
-            let buf = unsafe { &mut *core::ptr::addr_of_mut!(RING_BUF) };
-            buf[at][..len].copy_from_slice(&block[..len]);
-            let lens = unsafe { &mut *core::ptr::addr_of_mut!(RING_LEN) };
-            lens[at] = len as u8;
-            self.ring.put(slot);
-        }
-        self.drain(api);
-        let now = api.now();
-        if self.credit_due(now) {
-            self.report(api);
-        }
+        let slot = (self.head + self.count) % RING;
+        let len = block.len().min(MAX_BLOCK);
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(RING_BUF) };
+        buf[slot][..len].copy_from_slice(&block[..len]);
+        let lens = unsafe { &mut *core::ptr::addr_of_mut!(RING_LEN) };
+        lens[slot] = len as u8;
+        self.count += 1;
+        self.pump(api);
     }
 
-    /// Moves the ring into the loader while it has room. Returns whether a block went out.
-    fn drain(&mut self, api: &Api) -> bool {
+    /// Gives the speaker the sound while its queue has room: the next block is decoded when the one before it is all
+    /// taken. A ring that ran dry waits for a fresh prime before it goes on.
+    pub fn pump(&mut self, api: &Api) {
         if !self.open {
-            return false;
+            return;
         }
-        if !self.started {
-            let ready = self.ring.contiguous() >= PREBUF;
+        if !self.primed {
+            let need = if self.started { PREBUF_AGAIN } else { PREBUF };
             let waited = api.now().wrapping_sub(self.filling_from) >= START_MS;
-            if !ready && !(waited && !self.ring.empty()) {
-                return false;
+            if self.count < need && !(waited && self.count > 0) {
+                return;
             }
+            self.primed = true;
             self.started = true;
         }
-        let mut wrote = false;
-        // One question about the loader's queue for the whole pass, not one per block: the answer comes back over the
-        // same app channel the stream's frames use, and the watch's app thread has nothing to spare.
-        let mut queued = api.audio_queued().max(0);
-        let block = self.block_bytes() as i32;
         loop {
-            if self.ring.head() {
-                if queued + block > QUEUE_BYTES {
-                    break;
+            if self.pcm_off >= self.pcm_len {
+                if self.count == 0 {
+                    // The ring ran dry: the next sound waits for a fresh prime, so a slow moment is not heard.
+                    self.primed = false;
+                    return;
                 }
-                if !self.play_head(api) {
-                    // The queue filled between the question and the write: the block keeps its place and the next
-                    // tick plays it, instead of losing its 30 ms of the song for good.
-                    break;
+                let at = self.head;
+                let len = unsafe { *core::ptr::addr_of!(RING_LEN) }[at] as usize;
+                let block = unsafe { &*core::ptr::addr_of!(RING_BUF) }[at];
+                self.head = (self.head + 1) % RING;
+                self.count -= 1;
+                let decoded = decode_into(&block[..len.min(MAX_BLOCK)]);
+                self.pcm_off = 0;
+                self.pcm_len = 0;
+                if decoded == 0 {
+                    // Not a block: nothing to play, and holding it would stall every block behind it.
+                    continue;
                 }
-                queued += block;
-                wrote = true;
-                continue;
+                let n = if self.up { self.interpolate(decoded) } else { self.copy(decoded) };
+                self.pcm_len = self.pack(n);
+                if self.pcm_len == 0 {
+                    continue;
+                }
             }
-            if self.ring.empty() {
-                break;
+            let pcm = unsafe { &*core::ptr::addr_of!(PCM) };
+            let took = api.audio_write(&pcm[self.pcm_off..self.pcm_len]);
+            if took < 0 {
+                // The speaker is gone (a call, an alarm, the panel going dark): close the stream, so the app sees it
+                // closed and opens it again.
+                self.stop(api);
+                return;
             }
-            // A hole. The block behind it may still be on its way: a frame the stub refused is sent again behind the
-            // ones already in flight (the phone's `REFUSALS`), so it arrives late and out of order. Waiting a fixed
-            // time and then playing round it is what made the stream click - the sound was there to wait with, and
-            // the hole had barely 120 ms to fill. So the hole is held for as long as the loader still has sound to
-            // play, and only given up when the queue is down to the block in hand: a skip then costs one block's
-            // 30 ms, and stopping is worse than that.
-            if queued > block {
-                break;
+            let took = (took as usize) & !1;
+            if took == 0 {
+                // The loader's queue is full: it drains in 30 ms, and the block keeps its place until then.
+                return;
             }
-            self.ring.give_up();
+            self.pcm_off = (self.pcm_off + took).min(self.pcm_len);
         }
-        wrote
-    }
-
-    /// Decodes the head block and hands it to the loader. The block leaves the ring only once the loader has taken
-    /// some of its PCM, so a queue that filled behind the room check costs one tick instead of 30 ms of the song.
-    /// Returns whether the block was played.
-    fn play_head(&mut self, api: &Api) -> bool {
-        let at = self.ring.at(0);
-        let len = unsafe { *core::ptr::addr_of!(RING_LEN) }[at] as usize;
-        let block = unsafe { &*core::ptr::addr_of!(RING_BUF) }[at];
-        let decoded = decode_into(&block[..len.min(MAX_BLOCK)]);
-        if decoded == 0 {
-            // Not a block: nothing to play, and holding it would stall every block behind it.
-            self.ring.advance();
-            return false;
-        }
-        let n = if self.up { self.interpolate(decoded) } else { self.copy(decoded) };
-        if !self.write(api, n) {
-            return false;
-        }
-        self.ring.advance();
-        if self.lost {
-            // A closed speaker is not a full queue: writing on would keep decoding into nothing while the phone keeps
-            // sending. Drop the stream instead, so the app sees it closed and opens it again (and says so to the phone).
-            self.lost = false;
-            self.open = false;
-            self.ring.reset();
-            self.started = false;
-        }
-        true
     }
 
     /// The 2 -> 3 interpolation: three samples for every two, at the input's times 0, 2/3 and 4/3. The sample at 4/3
     /// lands past the end of the block, so it is carried over to the next block's first call instead of guessing it.
-    /// 244 input samples make 366 output samples, the same 732 bytes the credit counts.
+    /// 244 input samples make 366 output samples, the same 732 bytes the loader counts.
     fn interpolate(&mut self, n: usize) -> usize {
         let samples = unsafe { &*core::ptr::addr_of!(SAMPLES) };
         let out = unsafe { &mut *core::ptr::addr_of_mut!(OUT) };
@@ -464,70 +339,17 @@ impl Stream {
         (s * gain) >> 15
     }
 
-    /// Hands `n` samples (in `OUT`) to the loader, PCM in a static because the stack is not in the app block.
-    /// Returns whether the loader took any of it: nothing taken is its queue full, and the caller may try again.
-    fn write(&mut self, api: &Api, n: usize) -> bool {
+    /// Packs `n` samples of `OUT` into `PCM` (16-bit little endian) and returns the byte count.
+    fn pack(&mut self, n: usize) -> usize {
         let out = unsafe { &*core::ptr::addr_of!(OUT) };
         let pcm = unsafe { &mut *core::ptr::addr_of_mut!(PCM) };
-        let bytes = n * 2;
-        for i in 0..n.min(OUT_SAMPLES) {
+        let n = n.min(OUT_SAMPLES);
+        for i in 0..n {
             let [lo, hi] = out[i].to_le_bytes();
             pcm[2 * i] = lo;
             pcm[2 * i + 1] = hi;
         }
-        let mut sent = 0usize;
-        while sent < bytes {
-            let took = api.audio_write(&pcm[sent..bytes]);
-            if took <= 0 {
-                // 0: the loader's queue is full (it drains in 30 ms, the next write gets it); `-107`/`-12`: the
-                // speaker is gone. Stop writing this block, and let the caller close the stream for the second case.
-                if took < 0 {
-                    self.lost = true;
-                }
-                break;
-            }
-            sent += took as usize;
-        }
-        sent > 0
-    }
-
-    /// Whether the phone may be told the ring's room now (`CREDIT_GAP_MS`), so the uplink is not a frame per block.
-    fn credit_due(&self, now: u32) -> bool {
-        now.wrapping_sub(self.reported) >= CREDIT_GAP_MS
-    }
-
-    /// `M1F next room`: the block the ring wants next and how many blocks the phone may still be ahead of it.
-    ///
-    /// The phone sends only `next + room`, so `room` is the whole pipeline's room, not the ring's free slots alone:
-    /// a block the loader holds has left the ring but is still on the phone's side of the count, and a credit that
-    /// forgot it would throttle the phone at half a ring. With the loader's share added the ring fills to its lip,
-    /// and that - not half of it - is the buffer a stall has to eat.
-    pub fn report(&mut self, api: &Api) {
-        self.reported = api.now();
-        let loader = (api.audio_queued().max(0) as usize / self.block_bytes()).min(RING);
-        let room = (self.ring.room() as usize + loader).min(255) as u8;
-        api.send(&Model::credit_frame(self.ring.played(), room));
-    }
-
-    /// One block's PCM bytes: 476 at 8 kHz, 714 with the 2 -> 3 interpolation. The phone's block, not the widest one:
-    /// the loader's queue is 12 of these, and a block that does not fit is cut in half by `write`.
-    fn block_bytes(&self) -> usize {
-        let decoded = BLOCK_CODES * 2 * 2;
-        if self.up { decoded * 3 / 2 } else { decoded }
-    }
-
-    /// Keeps the stream moving: the ring fills the loader as it drains, and a credit goes out even when no block
-    /// arrived, so a stream that stopped has a way to start again.
-    pub fn tick(&mut self, api: &Api, now: u32) {
-        if !self.open {
-            return;
-        }
-        let wrote = self.drain(api);
-        if wrote && self.credit_due(now) {
-            self.report(api);
-        } else if now.wrapping_sub(self.reported) >= CREDIT_MS {
-            self.report(api);
-        }
+        n * 2
     }
 }
 
@@ -637,86 +459,39 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_plays_in_order_and_gives_up_on_a_late_block() {
-        let mut r = Ring::new();
-        assert_eq!(r.slot(0), Some(0));
-        r.put(0);
-        assert_eq!(r.slot(1), Some(1));
-        r.put(1);
-        assert_eq!(r.slot(1), None, "a resent block is not stored twice");
-        assert_eq!(r.contiguous(), 2);
-        assert!(r.head());
-        r.advance();
-        assert_eq!(r.played(), 1);
-        assert_eq!(r.held(), 1);
-        assert_eq!(r.room(), RING as u32 - 1);
-
-        // Block 2 is late: 3 is here but may not play ahead of it.
-        assert_eq!(r.slot(3), Some(2));
-        r.put(2);
-        r.advance();
-        assert!(!r.head(), "block 2 never arrived");
-        assert!(!r.empty());
-        r.give_up();
-        assert_eq!(r.played(), 3, "the missing block 2 is given up on");
-        assert!(r.head(), "block 3 is next now");
-        assert_eq!(r.slot(1), None, "an old block cannot come back");
-
-        // Past the ring's end, or behind it, is not a home.
-        assert_eq!(r.slot(r.next.wrapping_add(RING as u16)), None);
-        assert_eq!(r.slot(r.next.wrapping_sub(1)), None);
+    fn the_prime_is_five_seconds() {
+        // 238 samples a block at 8 kHz: 29.75 ms.
+        let samples = PREBUF * BLOCK_CODES * 2;
+        assert!(samples >= 5 * 8_000, "the prime is {samples} samples at 8 kHz");
+        assert!(RING > PREBUF, "the ring holds the prime and more");
+        assert!(PREBUF_AGAIN < PREBUF, "a dry ring waits for less than the first prime");
     }
 
     #[test]
-    fn the_ring_buffer_rotates_with_the_block_that_plays_next() {
-        let mut r = Ring::new();
-        for i in 0..3u16 {
-            let slot = r.slot(i).unwrap();
-            assert_eq!(r.at(slot), i as usize);
-            r.put(slot);
-        }
-        r.advance();
-        // Block 1 is next and its bytes are in physical slot 1: reading slot 0 would play block 0 again, forever.
-        assert_eq!(r.at(0), 1);
-        r.advance();
-        assert_eq!(r.at(0), 2);
-        // The head wraps round the buffer instead of walking off its end.
-        for _ in 0..(RING - 2) {
-            r.shift();
-        }
-        assert_eq!(r.at(0), 0);
-    }
-
-    #[test]
-    fn the_ring_room_is_what_the_phone_is_told() {
-        let mut r = Ring::new();
-        assert_eq!(r.room(), RING as u32);
-        for i in 0..RING {
-            assert_eq!(r.slot(i as u16), Some(i));
-            r.put(i);
-        }
-        assert_eq!(r.room(), 0, "full: the phone sends nothing more");
-        assert_eq!(r.contiguous(), RING as u32);
-    }
-
-    #[test]
-    fn a_phone_block_is_476_bytes_at_8_khz_and_714_upsampled() {
+    fn a_block_is_476_bytes_at_8_khz_and_714_upsampled() {
         let mut s = Stream::new();
-        assert_eq!(s.block_bytes(), 476);
-        // 6144 / 476: twelve blocks, 357 ms of the loader's queue.
-        assert_eq!(QUEUE_BYTES / s.block_bytes() as i32, 12);
+        let samples = unsafe { &mut *core::ptr::addr_of_mut!(SAMPLES) };
+        for i in 0..BLOCK_CODES * 2 {
+            samples[i] = 100;
+        }
+        let n = s.copy(BLOCK_CODES * 2);
+        assert_eq!(s.pack(n), 476);
         s.up = true;
-        assert_eq!(s.block_bytes(), 714);
-        // 6144 / 714: eight blocks, 183 ms - what the 2 -> 3 stream got out of the same queue.
-        assert_eq!(QUEUE_BYTES / s.block_bytes() as i32, 8);
+        s.filter = [Biquad::new(16384, 0, 0, 0, 0), Biquad::new(16384, 0, 0, 0, 0)];
+        // A block after the first one starts with the tail the block before it carried over.
+        s.carried = true;
+        s.hold = 100;
+        let n = s.interpolate(BLOCK_CODES * 2);
+        assert_eq!(s.pack(n), 714);
     }
 
     #[test]
     fn a_stream_that_was_never_opened_is_closed() {
         let s = Stream::new();
         assert!(!s.is_open());
-        assert_eq!(s.ring.played(), 0);
+        assert!(!s.waiting());
+        assert_eq!(s.count, 0);
         assert_eq!(s.vol, 100);
-        assert!(!s.started);
+        assert!(!s.primed);
     }
 }

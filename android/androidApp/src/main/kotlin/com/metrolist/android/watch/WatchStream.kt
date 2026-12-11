@@ -21,21 +21,20 @@ import kotlinx.coroutines.launch
  * Streams the phone's own player to the watch's speaker.
  *
  * The phone stays the source: [WatchAudioTap] copies the player's PCM, this turns it into 8 kHz IMA ADPCM with the
- * tuning the SDK measured on a real watch, and sends it one block per credit the watch reports (`M1F next room`). The
- * watch's reorder ring plus its loader's 6 KiB queue is the buffer, so the stream follows the watch's DAC clock rather
- * than the link's speed.
+ * tuning the SDK measured on a real watch, and sends one block as soon as it is made.
  *
- * Blocks go out in the order they are made, and four frames stay unanswered at once (the stub drops a fifth).
- * [WatchChannel] writes them in submission order. The watch stores each block under its `seq` and plays them in that
- * order, so a frame that still arrives late is not a hole any more - and the credit counts the ring's free slots, not
- * the loader's, so about 2.8 s of sound stands between this loop and the speaker. The watch is the buffer because this
- * loop cannot be: it taps the player as it plays, at 1x, so it can never get ahead of the song by more than the sound it
- * has already produced. The SDK's own player (`sdk/examples/ytmusic`) keeps 7 s the same way from a file it can encode
- * faster than real time.
+ * There is no flow control, and that is on purpose: this is what the working Watch Music app does. The phone taps its
+ * own player, so it produces at 1x and cannot outrun the link; a credit frame per block only took a frame back for
+ * every block forward, and the frames it did not get were the blocks that played late. The watch is the buffer: it
+ * keeps 5 s of blocks in arrival order and starts its speaker only when they are all there.
+ *
+ * Blocks go out in the order they are made, one frame at a time, each waiting for the watch's status: the sender
+ * Watch Menu 2 uses. The queue here is only what the link has not taken yet; when it overflows, the newest block is
+ * dropped, because the watch's ring is already as far ahead as it can be.
  */
 internal class WatchStream(
-    /** Hands one frame to the link in call order; false when the link cannot take it this pass. */
-    private val send: (ByteArray) -> Boolean,
+    /** Writes one frame to the link and waits for its status, as Watch Menu 2's host does; false on a dead link. */
+    private val send: suspend (ByteArray) -> Boolean,
     /** The stream ended without being asked to (a dead link): whatever muted the phone's sink for it is undone. */
     private val onStopped: () -> Unit = {},
 ) {
@@ -50,10 +49,6 @@ internal class WatchStream(
      * stops and restarts the stream, and a deque cleared under the loop is a crash of its own.
      */
     private val queue = Channel<ByteArray>(MAX_QUEUED)
-
-    /** The block index one past what the watch allows (absolute, unwrapped). */
-    @Volatile
-    private var allowed = 0
 
     @Volatile
     private var stopping = false
@@ -73,10 +68,21 @@ internal class WatchStream(
     var running: Boolean = false
         private set
 
+    /** The loop had nothing to hand over this pass: the link is the only thing that can move the stream now. */
+    @Volatile
+    private var idle = false
+
+    /**
+     * The loop is waiting for the link, not for the watch: the watch's own frames (a stop, the crown) only reach the
+     * phone on a frame the phone sends (`docs/abi-1.1.md`, "Data channel"), so the service sends a PING while this is
+     * true. A healthy stream needs none: its block frames carry the watch's frames back.
+     */
+    fun idle(): Boolean = running && idle
+
     /**
      * The watch asked for its speaker and has not been let go since. A stopped stream must not come back from a
-     * credit: an open speaker's watch reports credit every 250 ms, so a stop that the next credit undoes would leave
-     * the sound on the watch after the user moved it to the phone.
+     * stray frame: an open speaker's watch keeps sending, so a stop that the next frame undoes would leave the sound
+     * on the watch after the user moved it to the phone.
      */
     @Volatile
     private var armed = false
@@ -89,7 +95,6 @@ internal class WatchStream(
         stop()
         armed = true
         sent = 0
-        allowed = 0
         start(openRequest = true)
     }
 
@@ -103,32 +108,7 @@ internal class WatchStream(
         if (running) return
         armed = true
         sent = 0
-        allowed = 0
         start(openRequest = false)
-    }
-
-    /**
-     * `M1F next room`: the watch plays block `next` next and has `room` free slots behind it in its ring. `next` is
-     * its u16, unwrapped against what has already gone out: it is behind by however much the watch's ring holds, so
-     * it is a credit for `next + room`, never a rewind.
-     */
-    fun credit(
-        next: Int,
-        room: Int,
-    ) {
-        // A speaker nobody asked for (the phone moved the sound elsewhere): its credit is not an invitation.
-        if (!armed) return
-        val base = sent
-        // Signed, so a `next` a ring's worth of blocks behind the frames in flight is still this stream's.
-        val ahead = ((next - base + 0x8000) and 0xFFFF) - 0x8000
-        // Outside the ring plus the frames in flight is a stale u16 from before a restart: it cannot ask for a
-        // rewind, and it cannot ask for a burst of a thousand blocks either.
-        if (ahead < -AHEAD || ahead > AHEAD) return
-        val limit = base + ahead + room
-        if (limit > allowed) allowed = limit
-        // A loop that stopped on its own carries on where the watch is, not from block 0. Its speaker is already
-        // open (it just reported credit), so no `M1o` goes out.
-        if (!running) start(openRequest = false)
     }
 
     private fun start(openRequest: Boolean) {
@@ -136,6 +116,7 @@ internal class WatchStream(
         val mine = generation
         running = true
         stopping = false
+        idle = false
         drain()
         WatchAudioTap.clear()
         WatchAudioTap.enabled = true
@@ -155,7 +136,7 @@ internal class WatchStream(
                         WatchAudioTap.clear()
                         running = false
                         if (!stopping) {
-                            // The phone's sink was unmuted for it: a credit must not restart into double audio.
+                            // The phone's sink was unmuted for it: a stray frame must not restart into double audio.
                             armed = false
                             Log.w(TAG, "watch stream ended on its own after $sent blocks")
                             onStopped()
@@ -205,29 +186,33 @@ internal class WatchStream(
                     }
                 }
             }
-            while (sent < allowed) {
+            // One block at a time, each waiting for the watch's status, as Watch Menu 2's host sends: the watch's
+            // ring is the buffer, and a block that could not be written keeps its place instead of being lost.
+            var handed = 0
+            while (true) {
                 val block = pending ?: queue.tryReceive().getOrNull() ?: break
-                // Handed over from this one loop, so seq order is submission order and the link keeps it.
                 if (!send(WatchProtocol.audioBlock(sent, block))) {
                     pending = block
+                    delay(RETRY_MS)
                     break
                 }
                 pending = null
                 sent++
+                handed++
             }
+            idle = handed == 0 && pending == null
             delay(STEP_MS)
         }
         // The page changed under the stream: nothing new is handed over; the link plays out what it has.
     }
 
-    /** One more block; a full queue drops its oldest, so the sound follows the song instead of trailing it. */
+    /**
+     * One more block. A full queue drops the new block: the watch's ring is already as far ahead of its speaker as it
+     * can be, so the newest sound is the one that has to go.
+     */
     private fun enqueue(block: ByteArray) {
         if (queue.trySend(block).isSuccess) return
-        // About a second and a half unanswered: the link has stalled, and a queue that only grows would put the sound
-        // minutes behind. A dropped block leaves a gap the watch jumps on the next block that does arrive.
-        queue.tryReceive()
-        queue.trySend(block)
-        Log.w(TAG, "watch stream dropped its oldest block: the link is behind by $MAX_QUEUED blocks")
+        Log.w(TAG, "watch stream dropped a block: the link is behind by $MAX_QUEUED blocks")
     }
 
     private fun drain() {
@@ -242,6 +227,7 @@ internal class WatchStream(
         job?.cancel()
         job = null
         running = false
+        idle = false
         WatchAudioTap.enabled = false
         WatchAudioTap.clear()
         drain()
@@ -250,21 +236,11 @@ internal class WatchStream(
     private companion object {
         const val TAG = "MetrolistWatch"
 
-        /** App messages in flight: the stub keeps four unanswered and drops a fifth (see [WatchChannel]). */
-        const val WINDOW = 4
-
-        /** The blocks the watch's reorder ring holds (`RING` in its `audio.rs`, 2.9 s at 8 kHz). */
-        const val RING = 96
-
-        /**
-         * How far the watch's `next` may sit from what has gone out and still be this stream's. The watch is behind by
-         * everything it holds (its whole ring, its loader's queue and a credit's worth of frames), so this is not the
-         * ring but two of them; a stale u16 from before a restart is thousands of blocks away.
-         */
-        const val AHEAD = RING * 2
-
-        /** How often the loop looks at the tap and the credits. */
+        /** How often the loop looks at the tap and the link. */
         const val STEP_MS = 8L
+
+        /** How long the loop waits before it tries a block the link could not take again. */
+        const val RETRY_MS = 20L
 
         /**
          * Samples read from the tap at a time: 8192 shorts is about 93 ms of 44.1 kHz stereo, far more than one
@@ -272,14 +248,14 @@ internal class WatchStream(
          */
         const val CHUNK_SAMPLES = 8_192
 
-        /** Room for a read's worth of resampled samples, in blocks of 22 ms. */
+        /** Room for a read's worth of resampled samples, in blocks of 30 ms. */
         const val TAIL_BLOCKS = 16
 
         /**
-         * Blocks waiting for the link: 0.7 s. It has to cover a slow patch of the link without throwing a block away,
-         * and it must not grow into a second of backlog the watch would then play late: this queue is the only place
-         * where the stream can drift away from the song.
+         * Blocks waiting for the link: 5.5 s, the watch's whole ring. A slow patch of the link must not throw a block
+         * away - a dropped block is a hole the watch hears as a click - and the watch's ring is deep enough to take
+         * this much at once, so the queue can hold a whole stall and hand it over when the link comes back.
          */
-        const val MAX_QUEUED = 24
+        const val MAX_QUEUED = 184
     }
 }
