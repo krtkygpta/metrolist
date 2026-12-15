@@ -1706,6 +1706,9 @@ fun PlayerScreen(
                                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                     ) {
+                                                        if (!isTv && !isListenTogetherGuest) {
+                                                            platform.PlaybackOutputButton(Modifier.size(36.dp).playerControlBlend())
+                                                        }
                                                         if (!isTv && !isListenTogetherGuest && platform.supportsCasting &&
                                                             Settings.shared.isPlayerCastButtonVisible
                                                         ) {

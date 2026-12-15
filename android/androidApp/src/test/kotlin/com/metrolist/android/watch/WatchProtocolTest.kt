@@ -11,6 +11,62 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WatchProtocolTest {
+    @Test
+    fun gradientUsesDistinctSwatchesAndFillsMissingColors() {
+        val tones = listOf(0xff0000, 0x00ff00, 0x0000ff, 0xffffff)
+        val result = WatchProtocol.gradientColors(listOf(0xff0000, 0xfe0201, 0x00ff00), tones)
+        assertEquals(WatchProtocol.gradientColors(emptyList(), tones), result)
+        assertEquals(0xf800, (result and 65535L).toInt())
+        assertEquals(0x07e0, ((result ushr 16) and 65535L).toInt())
+    }
+
+    @Test
+    fun softBackgroundFitsOnePacket() {
+        val image = ByteArray(4608) { if (it < 2304) 0 else -1 }
+        val data = WatchProtocol.blurredCover(image)
+        assertEquals(124, data.size)
+        assertEquals("M1Z", data.decodeToString(0, 3))
+        assertEquals(-1, data[3].toInt())
+        assertTrue(data.sliceArray(4..15).all { it == 0.toByte() })
+        assertTrue(data.takeLast(12).all { it.toInt() == -1 })
+    }
+
+    @Test
+    fun thumbnailIsOptInAndRowsFitTheLink() {
+        assertEquals(WatchProtocol.Command.Artwork(true), WatchProtocol.parse("M1Y\u0001".toByteArray()))
+        assertEquals(WatchProtocol.Command.Artwork(true, true), WatchProtocol.parse("M1Y\u0002".toByteArray()))
+        assertNull(WatchProtocol.parse("M1Y\u0003".toByteArray()))
+        val pixels = ByteArray(4608) { it.toByte() }
+        for (row in 0..47) {
+            val packet = WatchProtocol.thumbnailRow(pixels, row)
+            assertEquals(100, packet.size)
+            assertEquals(row, packet[3].toInt())
+            assertTrue(packet.copyOfRange(4, 100).contentEquals(pixels.copyOfRange(row * 96, row * 96 + 96)))
+        }
+    }
+
+    @Test
+    fun speakerTuningAttenuatesBassWithoutBoosting420Hz() {
+        fun rms(hz: Int): Double {
+            val input = ShortArray(48000) { (8000 * kotlin.math.sin(it * 2.0 * Math.PI * hz / 48000)).toInt().toShort() }
+            val output = ShortArray(8100)
+            val n = WatchDownmixer(48000).process(input, input.size, 1, output)
+            return kotlin.math.sqrt((400 until n).map { output[it].toDouble() * output[it] }.average())
+        }
+        assertTrue(rms(80) < rms(420) * 0.2)
+        assertTrue(rms(420) in 2400.0..4100.0)
+    }
+
+    @Test
+    fun coverFitsInDurationMessage() {
+        val pixels = intArrayOf(0xffff0000.toInt(), 0xff00ff00.toInt(), 0xff0000ff.toInt(), -1)
+        val rows = WatchProtocol.coverRows(pixels, 1, 4)
+        val frame = WatchProtocol.duration(300, rows)
+        assertEquals(listOf(77, 49, 84, 44, 1, 0, 248, 224, 7, 31, 0, 255, 255), frame.map { it.toInt() and 255 })
+        assertEquals(5, WatchProtocol.duration(300, 0L).size)
+        assertEquals(-1L, WatchProtocol.coverRows(intArrayOf(-1), 1, 1))
+    }
+
     private fun ascii(bytes: ByteArray): String = String(bytes, Charsets.ISO_8859_1)
 
     @Test
@@ -56,6 +112,17 @@ class WatchProtocolTest {
         // Fewer than seq, slot and one data byte is not an app message.
         assertNull(FirmwareChannel.appData(byteArrayOf(1, 2)))
         assertNull(FirmwareChannel.appData(ByteArray(0)))
+    }
+
+    @Test
+    fun seekAndSpeakerRecoveryHaveDistinctFrames() {
+        for (pos in listOf(0, 37, 100)) {
+            assertEquals(WatchProtocol.Command.Seek(pos), WatchProtocol.parse("M1k".toByteArray() + pos.toByte()))
+        }
+        assertNull(WatchProtocol.parse("M1k".toByteArray()))
+        assertNull(WatchProtocol.parse("M1k".toByteArray() + 101.toByte()))
+        assertEquals(WatchProtocol.Command.RecoverSpeaker, WatchProtocol.parse("M1r".toByteArray()))
+        assertNull(WatchProtocol.parse("M1r0".toByteArray()))
     }
 
     @Test
@@ -312,5 +379,30 @@ class WatchProtocolTest {
         assertEquals(0x07E0, WatchProtocol.rgb565(0x00FF00))
         assertEquals(0x001F, WatchProtocol.rgb565(0x0000FF))
         assertEquals(0xFFFF, WatchProtocol.rgb565(0xFFFFFF))
+    }
+
+    @Test
+    fun playerThemeUsesReservedRowAndLittleEndianColors() {
+        org.junit.Assert.assertArrayEquals(
+            byteArrayOf(77, 49, 90, -2, 1, 0, 3, 2, 5, 4, 7, 6, -1, -1),
+            WatchProtocol.theme(listOf(1, 0x203, 0x405, 0x607, 0xffff)),
+        )
+    }
+
+    @Test
+    fun appLaunchAndPlaybackIntentAreDistinctFromHelloAndToggle() {
+        fun parse(value: String) = WatchProtocol.parse(value.encodeToByteArray())
+        org.junit.Assert.assertEquals(WatchProtocol.Command.AppOpened, parse("M1!"))
+        org.junit.Assert.assertEquals(WatchProtocol.Command.Hello, parse("M1?"))
+        org.junit.Assert.assertEquals(WatchProtocol.Command.SetPlaying(true), parse("M1=\u0001"))
+        org.junit.Assert.assertEquals(WatchProtocol.Command.SetPlaying(false), parse("M1=\u0000"))
+        for (bad in listOf("M1!x", "M1=", "M1=\u0002", "M1=00")) org.junit.Assert.assertNull(parse(bad))
+    }
+
+    @Test
+    fun rememberedSpeakerOnlyReturnsWhenPlaybackIsIdle() {
+        for (bits in 0..7) {
+            org.junit.Assert.assertEquals(bits == 1, restoreWatchOutput(bits and 1 != 0, bits and 2 != 0, bits and 4 != 0))
+        }
     }
 }

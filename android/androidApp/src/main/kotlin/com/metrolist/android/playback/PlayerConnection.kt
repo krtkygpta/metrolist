@@ -772,7 +772,8 @@ class PlayerConnection(
                 "watch play: attempt %d switched=%s current=%s",
                 attempt,
                 switched,
-                service.player.currentSong.value?.id,
+                service.player.currentSong.value
+                    ?.id,
             )
             if (switched) return true
         }
@@ -1680,10 +1681,10 @@ class PlayerConnection(
         )
     }
 
-    /** Sends the player's audio to one output device, or back to the platform's choice when `null`. */
     /** The device the player's audio really routes to: what the watch's "Play on" page fills in. */
     fun outputDeviceId(): Int? = musicService?.player?.outputDeviceId()
 
+    /** Sends the player's audio to one output device, or back to the platform's choice when `null`. */
     fun setOutputDeviceFromRemote(device: Any?) {
         musicService?.player?.setPreferredDevice(device)
     }
@@ -1765,6 +1766,10 @@ class PlayerConnection(
         if (deferUntilConnected { setPlaybackSpeedFromRemote(speed) }) return
         val normalizedSpeed = normalizePlaybackTempo(speed) ?: return
         musicService?.player?.setPlaybackSpeed(normalizedSpeed)
+    }
+
+    internal fun setWatchOutput(enabled: Boolean) {
+        (musicService?.player as? ExoPlaybackPlayer)?.setWatchOutput(enabled)
     }
 
     fun setVolumeFromRemote(volume: Float) {

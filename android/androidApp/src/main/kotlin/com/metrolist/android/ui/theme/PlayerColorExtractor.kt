@@ -80,7 +80,7 @@ object PlayerColorExtractor {
         fallbackColor: Color,
     ): PlayerArtworkColors = colorsFromPalette(quantizePixels(pixels), fallbackColor)
 
-    private fun quantizePixels(pixels: IntArray): Map<Int, Int> {
+    internal fun quantizePixels(pixels: IntArray): Map<Int, Int> {
         val accepted = IntArray(pixels.size)
         var count = 0
         for (pixel in pixels) {

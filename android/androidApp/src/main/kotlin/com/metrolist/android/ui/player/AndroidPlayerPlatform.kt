@@ -96,6 +96,12 @@ class AndroidPlayerPlatform(
     override val supportsCasting = true
 
     @Composable
+    override fun PlaybackOutputButton(modifier: Modifier) {
+        com.metrolist.android.watch
+            .WatchOutputButton(modifier)
+    }
+
+    @Composable
     override fun isListenTogetherGuest(): Boolean {
         val manager = listenTogetherManager
         val role by manager?.role?.collectAsState() ?: remember { mutableStateOf(ListenTogetherRoomRole.NONE) }

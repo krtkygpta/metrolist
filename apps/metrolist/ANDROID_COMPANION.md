@@ -5,10 +5,7 @@ YouTube Music client: it owns the account and the sign-in, the downloads, the li
 a node to browse and an item to play, and shows what the phone reports. The watch never stores an account token,
 cookie, track URL or file.
 
-The fork is [MetrolistGroup/Metrolist](https://github.com/MetrolistGroup/Metrolist) plus a **Settings → Watch** switch
-and the module described here. Nothing else about the app changes. Metrolist is Kotlin Multiplatform: the BLE link is
-Android-only, so it lives in `androidApp`; the node mapping is plain data and can live in `shared` if desktop and iOS
-want it later.
+The Android integration adds **Settings → Watch** and an output picker to [Metrolist](https://github.com/MetrolistGroup/Metrolist). The Bluetooth service runs in Android. Other platforms use the default player controls.
 
 ## Connection model
 
@@ -19,9 +16,7 @@ want it later.
    `02F00000-…-FFE2`, write `AT GETSECRET` to the shell `77D4FF01-…`, then seal every frame with `K`. No bind, no
    "Paired" popup, Nothing X keeps working.
 3. Treat `K` as a password: memory only, cleared when the GATT session closes, never logged or exported.
-4. Register with one `PING` (`0x90A7`). App messages then arrive as `0xB0A6` events without polling; `send` writes
-   go out as `MSG` (`0x90A5`) with slot `0xFF` (whatever app runs). An `EVENT` plaintext is **not** the app message:
-   it is `seq: u8 | slot: u8 | data` (`abi-1.1.md`, "Data channel"), so strip the first two bytes before parsing `M1`.
+4. Register with a `PING` (`0x90A7`). Send `MSG` frames to the verified Metrolist slot. Decode each `EVENT` as `seq: u8 | slot: u8 | data` before parsing `M1`. While the link is active, the phone checks the slot and pause flags every 250 ms with the app open or every second during discovery. It skips these checks during installs and while audio packets are flowing.
 5. Reconnect with backoff after BLE errors; Android needs a connected-device foreground service so the link survives
    the app being backgrounded. Re-send the full state after every reconnect.
 6. If the watch never answers, show a compatibility note (patched firmware with the channel key, App Loader of
@@ -44,18 +39,49 @@ phone sends one burst per answer and waits for the watch's next request. Integer
 | `M1p node index` | play item `index` of `node`: queue the node's songs from that item and start it |
 | `M1t cmd` | transport: `0` play/pause, `1` next, `2` previous |
 | `M1v level` | volume `0..=100` |
+| M1k percent | Seek on release, from 0 to 100. Ignore when duration is unavailable. |
+| M1V level | Watch speaker level, 0 to 100 |
+| M1r | Recover a closed watch speaker only while the watch is selected and the player is playing |
 | `M1q` | the watch's queue screen opened (or came back to): answer with `Q` and `J` |
 | `M1j index` | play queue entry `index` of the queue the phone has; the rest of the queue stays |
 | `M1f len query` | search the library: answer with the best matches as list frames for `SEARCH_NODE` (`250`) |
 
 The watch retries `?` every 0.6 s, doubling to 3 s, until the phone answers. A list request that is not answered in
-3 s is sent again. Duplicate `p`/`t` frames are idempotent.
+3 s is sent again. Avoid repeating transport commands. A second toggle reverses the first.
+
+### Player controls
+
+Artwork is optional. The watch sends M1Y followed by a byte (0 off, 1 thumbnail, 2 blurred background).
+The phone sends M1Z followed by the row index (0-47) and 48 RGB565 pixels in little-endian order.
+For mode 2 the phone sends a single 124-byte M1Z frame. Row 255 identifies a filtered 8 x 8 RGB565 grid in row order, skipping the four corners outside the round display. Older phone builds may only provide the four background colours in M1T.
+Row 254 carries five little-endian RGB565 colors for Material You, in order: surfaceContainer, onPrimary, secondaryContainer, onSecondaryContainer and onSurface. The primary color travels in M1S. This 14-byte message is independent of thumbnail visibility. Earlier watches ignore it.
+
+The watch displays only complete thumbnails. Streaming takes priority. When the watch is the speaker,
+thumbnail rows are spaced at least 90 ms apart. A slow link can delay them further. A compact blur can be sent in one message even when the audio queue stays busy.
+The phone can request the current artwork preference with a three-byte M1Y frame.
+
+Tap the palette in the Metrolist menu to open **Theme**.
+
+- **App** controls the menus. Choose **Metrolist** to follow the phone or select one of eleven fixed colors. **Material You** applies the palette to surfaces, text and controls. Turn it off to use only the accent on neutral surfaces.
+- **Player** has its own theme. **Material You** follows the Android player's dark palette by default. **Soft Focus** keeps white controls over the blurred cover regardless of the app color.
+- **Artwork** shows a rounded thumbnail beside the track details in either player theme. With Artwork off, Soft Focus receives a filtered grid in one packet. With Artwork on, it samples the thumbnail.
+
+Drag the timeline and release to seek. Swipe right outside the timeline to go back.
+Turn the crown to adjust volume or tap the speaker to open the volume controls.
+In Search, turn the crown to move the cursor. Delete removes the preceding letter.
+Play on uses the Android device name, falling back to the model. The protocol allows up to 20 UTF-8 bytes per output name, subject to space in the shared frame.
+Elapsed time is approximate because the phone reports progress in whole percentages.
+
+The phone sends the four colours in the duration message when the track changes or the app reconnects.
+The watch also accepts a five-byte duration message without colours. Earlier test builds with a strict five-byte
+parser ignore extended duration messages. The watch interpolates the colours locally without downloading a bitmap.
 
 ### Phone → watch
 
 | Frame | Meaning |
 |---|---|
-| `M1S flags pos vol tlen title alen artist colour:u16le` | now playing. `flags`: bit 0 playing, bit 1 the phone's liked state (the watch ignores it), bit 2 a track is there. `pos` 0..=100 percent. `title` ≤ 34 bytes, `artist` ≤ 20. `colour` is the artwork's dominant RGB565, for the player's glow and ring; `0` when unknown |
+| `M1S flags pos vol tlen title alen artist colour:u16le` | now playing. `flags`: bit 0 playing, bit 1 the phone's liked state (the watch ignores it), bit 2 a track is there. `pos` 0..=100 percent. `title` ≤ 34 bytes, `artist` ≤ 20. `colour` is the dark theme primary in RGB565 (older builds send a dominant color); `0` when unknown |
+| M1T seconds:u16le [top:u16le upper:u16le lower:u16le bottom:u16le] | Track duration in seconds, or zero if unavailable. Optional RGB565 palette. Earlier builds send four row averages. |
 | `M1C n (id kind nlen name colour:u16le)*` | the root categories, in order. `kind` 0 opens a folder, 1 is a song list. `name` ≤ 20 bytes, `colour` RGB565. `n` ≤ 6 |
 | `M1B node kind total tlen title` | a list starts: `total` items follow, `title` ≤ 20 bytes |
 | `M1I node start n (tlen title alen artist colour:u16le id)*` | items `start..start+n` of that list; `n` ≤ 20. A folder item's `id` is the node to browse next; a song's is `0xFF`. `colour` is the item's (or its artwork's average) RGB565 for the watch's row |
@@ -190,6 +216,48 @@ signed-out app answers `M1X node 2`. When the account changes, resend `S` and th
 - Commands are serialized; a failure still answers with a fresh `M1S` so the watch never keeps an optimistic state.
 - The app keeps playing when the watch app closes; the watch is only a remote.
 
+## Speaker stream
+
+The phone remembers the Watch speaker choice per watch. Reopening Metrolist restores that choice when playback is paused and Cast is inactive. Playback waits for Play. Selecting a phone output clears the watch preference.
+
+M1! starts a new watch session. With a compatible phone, M1= requests a specific playback state (0 paused, 1 playing). Older companions use the M1t toggle. M1s closes the stream on exit. If audio blocks stop arriving, the watch requests a refill with M1r.
+
+The phone captures its decoded PCM and sends 8 kHz mono IMA ADPCM to the watch app.
+This BLE stream is separate from Bluetooth Classic A2DP.
+
+| Frame | Direction | Meaning |
+|---|---|---|
+| `M1o rate up` | Phone → watch | Open the speaker; the current phone sends rate `8`, up `0`. |
+| `M1R` | Watch → phone | Speaker open; start the stream at sequence zero. Ignore this reply if already streaming. |
+| `M1a seq block` | Phone → watch | Sequence is a wrapping little-endian `u16`. Block is predictor `i16le`, step index `u8`, then IMA codes, low nibble first. |
+| `M1c` | Phone → watch | Close the speaker and discard pending playback. |
+
+A normal block has 119 code bytes and 238 samples: 29.75 ms at 8 kHz. Its complete
+M1 frame is 127 bytes. The block header makes each block independently decodable.
+The existing 16 kHz interpolation option remains supported by the watch.
+
+Capture must continue while Bluetooth delivery waits for an acknowledgement.
+For queued blocks the phone can overlap two acknowledgements. It keeps at most 184 encoded blocks; a longer stall drops new source blocks.
+Increment sequence numbers for every source block, including dropped blocks, and
+reuse the same sequence when retrying a transport write. This lets the watch ignore
+duplicates, fade through gaps of up to four blocks and restart buffering after a
+larger discontinuity. Older watch apps ignore sequence numbers.
+
+The watch buffers 18 blocks before starting, about 0.54 seconds at 8 kHz. After
+an underrun it waits for 32 blocks, with a 1.1-second fallback measured from
+the first block of that refill. These buffers add latency; they cannot restore
+samples lost before encoding or give an 8 kHz stream A2DP's fidelity.
+
+On seek, discard queued audio and reset the encoder. Send a new open frame before
+sequence zero to flush the watch's pending PCM. Send the current volume after
+opening. The watch applies the gain once and ramps changes over 32 samples.
+
+Tap EQ in the volume controls to open Sound. The bottom button cycles through Flat, Soft, Warm, Bass, Custom, Vocals, Bright and Punch.
+Tap a bar to select it, then turn the crown to adjust it by 1 dB per step. The selected bar uses the full accent color. Other bars use a muted fill. Dragging a bar or changing its gain selects Custom. The five bands are centred at 170 Hz, 380 Hz, 1.15 kHz, 1.9 kHz and 2.7 kHz. Each runs from -9 to +9 dB in 1 dB steps. The watch stream uses 8 kHz mono audio. The EQ only affects the watch speaker.
+These settings affect the watch speaker stream only. Peak limiting stays active on every preset.
+
+The compressed audio queue has 64 built-in slots. If the loader grants an optional 8,000-byte arena, the queue holds 128 packets. The app requests this extra buffer when the speaker opens and releases it when playback stops. Swiping away from the page stops the speaker and blocks the app until resume. The phone can retain its Bluetooth connection during phone playback. The LVGL image source must remain inside the app image, so the arena cannot directly supply a full-screen cover.
+
 ## Settings → Watch
 
 One switch ("Connect to watch"), the connection state (Bluetooth, channel, last message), and a **Test connection**
@@ -198,14 +266,13 @@ diagnostics.
 
 ## Privacy
 
-Only counts, names the user already sees, colours and play state cross the link; anyone in BLE range can read the
-channel. Never send the account email, cookies, tokens, file paths or download URLs. Keep `K` in memory.
+The link carries track metadata, playback controls, search queries and, when enabled,
+cover thumbnails and compressed mono audio. Keep credentials, file paths and download
+URLs on the phone.
 
 ## Release gates
 
-- Firmware: channel key `K` needs the patched stub and a loader from 2026-11-13 or later; `own_back`, the LVGL app and
-  its pages need the loader the app names in `store.md`: **2026-11-27**, `loader-2026-11-27-2018e1a.wp2app`, built from
-  cmf-watch-sdk `2018e1a` and still listed under Experimental in FMC.
+- The watch needs patched firmware with the app channel. The bundled loader from 2026-11-30 provides the speaker API. The SDK build pin is separate. Loaders without the optional memory API use the built-in audio queue.
 - Android: Nothing X + the fork at the same time on each supported vendor/version (no new pairing popup, both keep
   notifications, the channel survives screen-off and a service restart).
 - Watch: `make test APP=metrolist`, `make build APP=metrolist`, `make check`, then the emulator or a real watch

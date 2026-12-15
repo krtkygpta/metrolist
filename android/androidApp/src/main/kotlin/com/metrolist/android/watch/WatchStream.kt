@@ -8,50 +8,47 @@ package com.metrolist.android.watch
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.coroutines.coroutineContext
+import kotlin.math.roundToInt
 
 /**
- * Streams the phone's own player to the watch's speaker.
- *
- * The phone stays the source: [WatchAudioTap] copies the player's PCM, this turns it into 8 kHz IMA ADPCM with the
- * tuning the SDK measured on a real watch, and sends one block as soon as it is made.
- *
- * There is no flow control, and that is on purpose: this is what the working Watch Music app does. The phone taps its
- * own player, so it produces at 1x and cannot outrun the link; a credit frame per block only took a frame back for
- * every block forward, and the frames it did not get were the blocks that played late. The watch is the buffer: it
- * keeps 5 s of blocks in arrival order and starts its speaker only when they are all there.
- *
- * Blocks go out in the order they are made, one frame at a time, each waiting for the watch's status: the sender
- * Watch Menu 2 uses. The queue here is only what the link has not taken yet; when it overflows, the newest block is
- * dropped, because the watch's ring is already as far ahead as it can be.
+ * Streams the player's PCM as 8 kHz IMA ADPCM through the watch app channel.
+ * Capture and Bluetooth delivery run separately: waiting for a transport acknowledgement must not stop the
+ * PCM tap from being drained. Both the encoded queue and the watch's playback ring are bounded.
+ * Sequence numbers describe source blocks, including blocks dropped when the queue fills. A retry keeps its
+ * number so the watch can discard duplicates and conceal short gaps without changing playback duration.
  */
 internal class WatchStream(
     /** Writes one frame to the link and waits for its status, as Watch Menu 2's host does; false on a dead link. */
     private val send: suspend (ByteArray) -> Boolean,
-    /** The stream ended without being asked to (a dead link): whatever muted the phone's sink for it is undone. */
+    /** The stream ended without being asked to (a dead link): the service reconnects. */
     private val onStopped: () -> Unit = {},
+    private val onMissingSource: suspend () -> Unit = {},
+    private val onBuffering: (Boolean) -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var job: Job? = null
 
     /** Which run of the loop this is: a job that ends late must not tidy up the run that replaced it. */
+    @Volatile
     private var generation = 0
 
-    /**
-     * Blocks waiting for a frame, oldest first, at most [MAX_QUEUED]. A channel and not a deque: the link thread
-     * stops and restarts the stream, and a deque cleared under the loop is a crash of its own.
-     */
-    private val queue = Channel<ByteArray>(MAX_QUEUED)
-
-    @Volatile
-    private var stopping = false
+    private data class Block(
+        val epoch: Int,
+        val sequence: Int,
+        val bytes: ByteArray,
+    )
 
     /**
      * 0..=1, from the watch's crown. The watch applies it to its own samples (squared, so its steps sound even);
@@ -60,9 +57,18 @@ internal class WatchStream(
     @Volatile
     var volume: Float = 1f
 
-    /** How many blocks have been given a frame. It keeps counting across a restart, so the watch's `next` still fits. */
+    /** Successfully acknowledged blocks in this run, for the end-of-stream diagnostic. */
     @Volatile
     private var sent = 0
+
+    @Volatile
+    private var caughtUp = false
+
+    // New thumbnail rows only go out after priming, when the sender had no backlog.
+    fun artworkWindow(): Boolean = buffered() && caughtUp
+
+    // The watch primes its speaker after 18 acknowledged 29.75 ms blocks.
+    fun buffered(): Boolean = running && sent >= 18
 
     @Volatile
     var running: Boolean = false
@@ -80,50 +86,33 @@ internal class WatchStream(
     fun idle(): Boolean = running && idle
 
     /**
-     * The watch asked for its speaker and has not been let go since. A stopped stream must not come back from a
-     * stray frame: an open speaker's watch keeps sending, so a stop that the next frame undoes would leave the sound
-     * on the watch after the user moved it to the phone.
-     */
-    @Volatile
-    private var armed = false
-
-    /**
      * The phone wants its sound on the watch's speaker: open it (`M1o`) and start at block 0. The service calls this
      * when the user picks the watch, and again when a paused song starts playing on it.
      */
+    @Synchronized
     fun open() {
         stop()
-        armed = true
         sent = 0
-        start(openRequest = true)
+        start()
     }
 
-    /**
-     * The watch answered `M1o` with `M1R`: its speaker is open and its ring starts at block 0. That answer is not an
-     * invitation to open the speaker again - opening sends `M1o`, the watch answers `M1R`, and the two would tear the
-     * speaker down and rebuild it for ever, a few blocks at a time. So a running loop ignores it; a loop that is not
-     * running (a fresh watch app on a link that was already streaming) starts here, into the ring the watch just made.
-     */
-    fun ready() {
-        if (running) return
-        armed = true
-        sent = 0
-        start(openRequest = false)
-    }
-
-    private fun start(openRequest: Boolean) {
+    private fun start() {
         generation++
         val mine = generation
-        running = true
-        stopping = false
-        idle = false
-        drain()
-        WatchAudioTap.clear()
+        // Arm before the route changes. The previous producer reads only its own epoch.
         WatchAudioTap.enabled = true
+        running = true
+        caughtUp = false
+        onBuffering(true)
+        idle = false
+        val previous = job
+        previous?.cancel()
         job =
             scope.launch {
                 try {
-                    run(openRequest)
+                    previous?.cancelAndJoin()
+                    if (mine != generation) return@launch
+                    run()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -131,13 +120,12 @@ internal class WatchStream(
                     // watch asks for its speaker again.
                     Log.w(TAG, "watch stream stopped", error)
                 } finally {
-                    if (mine == generation) {
-                        WatchAudioTap.enabled = false
-                        WatchAudioTap.clear()
-                        running = false
-                        if (!stopping) {
-                            // The phone's sink was unmuted for it: a stray frame must not restart into double audio.
-                            armed = false
+                    synchronized(this@WatchStream) {
+                        if (mine == generation) {
+                            WatchAudioTap.enabled = false
+                            WatchAudioTap.clear()
+                            running = false
+                            onBuffering(false)
                             Log.w(TAG, "watch stream ended on its own after $sent blocks")
                             onStopped()
                         }
@@ -146,91 +134,149 @@ internal class WatchStream(
             }
     }
 
-    private suspend fun run(openRequest: Boolean) = coroutineScope {
+    private suspend fun run() =
+        coroutineScope {
+            val queue = Channel<Block>(MAX_QUEUED)
+            var opened = -1
+            val producer = launch { capture(queue) }
+            try {
+                openSpeaker()
+                var pending: Block? = null
+                while (isActive) {
+                    idle = true
+                    val block =
+                        pending ?: kotlinx.coroutines.withTimeoutOrNull(4_000L) { queue.receive() }
+                            ?: error("No decoded audio for four seconds")
+                    pending = null
+                    idle = false
+                    if (block.epoch != WatchAudioTap.epoch) continue
+                    // The first decoder format change is not a seek. Reopening here
+                    // would close the speaker we just started, before its first sample.
+                    if (opened == -1) opened = block.epoch
+                    if (opened != block.epoch) {
+                        // Opening resets both the speaker queue and sequence counter after a seek.
+                        caughtUp = false
+                        sent = 0
+                        onBuffering(true)
+                        openSpeaker()
+                        opened = block.epoch
+                    }
+                    if (block.bytes.isEmpty() || block.epoch != WatchAudioTap.epoch) continue
+                    // Only overlap acknowledgements when behind. The channel enqueues synchronously
+                    // before suspending, so both writes start in sequence, even on different dispatchers.
+                    val next = queue.tryReceive().getOrNull()
+                    val primed = buffered()
+                    caughtUp = next == null
+                    if (next != null && next.epoch == opened && next.bytes.isNotEmpty()) {
+                        val first = async(start = CoroutineStart.UNDISPATCHED) { transmit(block) }
+                        val second = async(start = CoroutineStart.UNDISPATCHED) { transmit(next) }
+                        if (first.await()) sent++
+                        if (second.await()) sent++
+                    } else {
+                        pending = next
+                        if (transmit(block)) sent++
+                    }
+                    if (!primed && buffered()) onBuffering(false)
+                }
+            } finally {
+                producer.cancel()
+                queue.cancel()
+            }
+        }
+
+    private suspend fun transmit(block: Block): Boolean {
+        if (block.epoch != WatchAudioTap.epoch) return false
+        val frame = WatchProtocol.audioBlock(block.sequence, block.bytes)
+        if (send(frame)) return true
+        delay(RETRY_MS)
+        if (block.epoch != WatchAudioTap.epoch) return false
+        if (!send(frame)) {
+            if (block.epoch != WatchAudioTap.epoch) return false
+            error("watch audio link stalled")
+        }
+        return true
+    }
+
+    private suspend fun openSpeaker() {
+        check(send(WatchProtocol.audioOpen(WatchAudioCodec.LINK_KHZ, upsample = false)))
+        check(send(WatchProtocol.audioVolume((volume * 100).roundToInt())))
+    }
+
+    private suspend fun capture(queue: Channel<Block>) {
         var codec = WatchAudioCodec.Encoder()
         var downmixer: WatchDownmixer? = null
-        var rate = 0
+        // Retry only once per handoff, and only if the player never delivered PCM.
+        // A congested BLE writer must never trigger a seek.
+        val startedAt = System.nanoTime()
+        var waitingForSource = true
+        var epoch = -1
         var channels = 0
         val pcm = ShortArray(CHUNK_SAMPLES)
         val mono = ShortArray(CHUNK_SAMPLES)
-        val tail = ShortArray(WatchAudioCodec.BLOCK_SAMPLES * TAIL_BLOCKS)
+        val tail = ShortArray(WatchAudioCodec.BLOCK_SAMPLES)
         var tailCount = 0
-        // A block the link would not take this pass; it keeps its place at the head of the queue.
-        var pending: ByteArray? = null
-        if (openRequest) send(WatchProtocol.audioOpen(WatchAudioCodec.LINK_KHZ, upsample = false))
-        while (isActive && !stopping) {
+        var sequence = 0
+        while (coroutineContext.isActive) {
+            val current = WatchAudioTap.epoch
             val tapRate = WatchAudioTap.sampleRate
             val tapChannels = WatchAudioTap.channels
-            if (tapRate > 0 && tapChannels > 0 && (tapRate != rate || tapChannels != channels)) {
-                rate = tapRate
+            if (tapRate > 0 && tapChannels > 0 && current != epoch) {
+                // Wake an idle sender even when the seek is still buffering.
+                if (epoch != -1) queue.send(Block(current, 0, ByteArray(0)))
+                epoch = current
+                sequence = 0
                 channels = tapChannels
-                downmixer = WatchDownmixer(rate)
+                downmixer = WatchDownmixer(tapRate)
                 codec = WatchAudioCodec.Encoder()
                 tailCount = 0
             }
             val mixer = downmixer
             if (mixer != null && channels > 0) {
-                val n = WatchAudioTap.read(pcm)
+                val n = WatchAudioTap.read(pcm, epoch)
                 if (n > 0) {
+                    waitingForSource = false
                     val produced = mixer.process(pcm, n / channels, channels, mono)
-                    val kept = produced.coerceAtMost(tail.size - tailCount)
-                    if (kept < produced) Log.w(TAG, "watch stream dropped ${produced - kept} samples")
-                    for (i in 0 until kept) {
+                    for (i in 0 until produced) {
                         tail[tailCount++] = mono[i]
-                    }
-                    while (tailCount >= WatchAudioCodec.BLOCK_SAMPLES) {
-                        val block = WatchAudioCodec.block(codec, tail, WatchAudioCodec.BLOCK_SAMPLES)
-                        tail.copyInto(tail, 0, WatchAudioCodec.BLOCK_SAMPLES, tailCount)
-                        tailCount -= WatchAudioCodec.BLOCK_SAMPLES
-                        enqueue(block)
+                        if (tailCount < tail.size) continue
+                        val block = WatchAudioCodec.block(codec, tail, tailCount)
+                        tailCount = 0
+                        if (!queue.trySend(Block(epoch, sequence, block)).isSuccess) {
+                            Log.w(TAG, "watch audio queue full; dropping source block $sequence")
+                        }
+                        sequence = (sequence + 1) and 0xffff
                     }
                 }
             }
-            // One block at a time, each waiting for the watch's status, as Watch Menu 2's host sends: the watch's
-            // ring is the buffer, and a block that could not be written keeps its place instead of being lost.
-            var handed = 0
-            while (true) {
-                val block = pending ?: queue.tryReceive().getOrNull() ?: break
-                if (!send(WatchProtocol.audioBlock(sent, block))) {
-                    pending = block
-                    delay(RETRY_MS)
-                    break
-                }
-                pending = null
-                sent++
-                handed++
+            if (waitingForSource && System.nanoTime() - startedAt >= 900_000_000L) {
+                waitingForSource = false
+                onMissingSource()
             }
-            idle = handed == 0 && pending == null
             delay(STEP_MS)
         }
-        // The page changed under the stream: nothing new is handed over; the link plays out what it has.
     }
 
-    /**
-     * One more block. A full queue drops the new block: the watch's ring is already as far ahead of its speaker as it
-     * can be, so the newest sound is the one that has to go.
-     */
-    private fun enqueue(block: ByteArray) {
-        if (queue.trySend(block).isSuccess) return
-        Log.w(TAG, "watch stream dropped a block: the link is behind by $MAX_QUEUED blocks")
+    // Drain pending writes before the stop command, including a cancelled seek.
+    suspend fun stopAndJoin() {
+        val previous =
+            synchronized(this) {
+                val active = job
+                stop()
+                active
+            }
+        previous?.join()
     }
 
-    private fun drain() {
-        while (queue.tryReceive().isSuccess) Unit
-    }
-
+    @Synchronized
     fun stop() {
-        stopping = true
-        armed = false
         // The job in flight is no longer this run: its cleanup must not reach the one that follows.
         generation++
         job?.cancel()
-        job = null
         running = false
+        onBuffering(false)
         idle = false
         WatchAudioTap.enabled = false
         WatchAudioTap.clear()
-        drain()
     }
 
     private companion object {
@@ -242,19 +288,11 @@ internal class WatchStream(
         /** How long the loop waits before it tries a block the link could not take again. */
         const val RETRY_MS = 20L
 
-        /**
-         * Samples read from the tap at a time: 8192 shorts is about 93 ms of 44.1 kHz stereo, far more than one
-         * iteration produces, and small enough that the resampler's output always fits `tail`.
-         */
         const val CHUNK_SAMPLES = 8_192
 
-        /** Room for a read's worth of resampled samples, in blocks of 30 ms. */
-        const val TAIL_BLOCKS = 16
-
         /**
-         * Blocks waiting for the link: 5.5 s, the watch's whole ring. A slow patch of the link must not throw a block
-         * away - a dropped block is a hole the watch hears as a click - and the watch's ring is deep enough to take
-         * this much at once, so the queue can hold a whole stall and hand it over when the link comes back.
+         * At most 5.5 seconds of encoded source audio. Longer link stalls drop new blocks; their sequence gaps
+         * remain visible to the watch. Keeping capture separate protects the much smaller PCM tap from send delays.
          */
         const val MAX_QUEUED = 184
     }

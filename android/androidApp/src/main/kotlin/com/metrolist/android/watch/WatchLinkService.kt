@@ -43,12 +43,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.koin.mp.KoinPlatform
@@ -79,10 +80,19 @@ class WatchLinkService : Service() {
     private var connectJob: Job? = null
     private var linkJob: Job? = null
     private var installJob: Job? = null
+
+    @Volatile private var artJob: Job? = null
+
+    @Volatile private var wantArt = false
+
+    @Volatile private var softCover = false
+    private var sendingCover: ArtworkColours.Sample? = null
+    private var sendingBlur = false
     private var searchJob: Job? = null
     private var installRequest: WatchInstallTarget? = null
 
     /** Where this phone can play, for the watch's "Play on" page. */
+    private val routeLock = Mutex()
     private val outputs by lazy { WatchOutputs(this) }
 
     /** The phone's player into the watch's speaker, while the watch is the output. */
@@ -90,20 +100,48 @@ class WatchLinkService : Service() {
         WatchStream(
             send = { frame -> channel?.send(frame).let { it != null && it >= 0 } },
             onStopped = ::streamStopped,
+            onMissingSource = {
+                withContext(Dispatchers.Main.immediate) {
+                    if (watchSelected && player.isPlaying.value && player.duration.value > 0) {
+                        val position = player.currentPositionMs()
+                        if (position in 1L until player.duration.value) player.seekToFromRemote(position)
+                    }
+                }
+            },
+            onBuffering = { busy -> WatchLinkState.update { it.copy(buffering = busy) } },
         )
     }
 
-    /** The stream ended without being asked to (a dead link): the phone's own sink was muted for it, so undo that. */
+    @Volatile private var appActive = false
+    private var lastRetry = 0L
+
     private fun streamStopped() {
-        val restore = mutedVolume ?: return
-        mutedVolume = null
+        val link = channel ?: return
         scope.launch {
-            withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(restore) }
+            routeLock.withLock {
+                if (link !== channel || !watchSelected || stream.running || !player.isPlaying.value) return@withLock
+                // A busy speaker or a burst of stale seek replies need not tear down GATT.
+                val now = SystemClock.elapsedRealtime()
+                verifiedAt = 0L
+                when {
+                    !link.connected || !watchAppOpen(link) -> {
+                        endSession(link)
+                    }
+
+                    lastRetry == 0L || now - lastRetry > 15000L -> {
+                        lastRetry = now
+                        startWatchStream()
+                    }
+
+                    else -> {
+                        withContext(Dispatchers.Main.immediate) { player.setPlayingFromRemote(false) }
+                        send(link, WatchProtocol.audioStop(), "stop after stall")
+                        WatchLinkState.update { it.copy(routeFailed = true) }
+                    }
+                }
+            }
         }
     }
-
-    /** The local volume the stream muted, put back when the watch stops being the output. */
-    private var mutedVolume: Float? = null
 
     /**
      * The user picked the watch as the output. Kept apart from [WatchStream.running], which is false while the song is
@@ -112,8 +150,16 @@ class WatchLinkService : Service() {
     @Volatile
     private var watchSelected = false
 
+    // Main-thread ownership of the local mute spans a handoff to another device.
+    private var mutedForWatch = false
+
+    private fun muteLocal(muted: Boolean) {
+        mutedForWatch = muted
+        player.setWatchOutput(muted)
+    }
+
     /** The last now-playing frame, and when: a repeat of it is not worth a frame while the stream runs. */
-    private var lastNow: WatchProtocol.NowPlaying? = null
+    @Volatile private var lastNow: WatchProtocol.NowPlaying? = null
 
     private var lastNowAt = 0L
 
@@ -137,7 +183,7 @@ class WatchLinkService : Service() {
 
     /** The playing track's average artwork colour, RGB565, for the watch's player background. */
     @Volatile
-    private var nowColour: Int = 0
+    private var nowCover = ArtworkColours.Sample(0)
 
     /** Koin is up and the player is available; a service restart before that cannot serve the link. */
     private var ready = false
@@ -170,41 +216,36 @@ class WatchLinkService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
-        if (!ready) {
-            // A started service must still enter the foreground once before it stops.
-            runCatching { startInForeground() }
-            stopSelf()
+        // A sticky restart has no visible caller. Android may have killed a parked
+        // process for memory, and promotion here would crash it again.
+        if (intent == null || intent.action == ACTION_STOP) {
+            stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopLink()
-                stopSelf()
+        if (intent.action == ACTION_VISIBLE) {
+            onScreen = intent.getBooleanExtra(EXTRA_VISIBLE, true)
+            if (!onScreen) {
+                if (linkJob == null) stopSelfResult(startId)
                 return START_NOT_STICKY
             }
-
+        }
+        if (!ready || !WatchSettings.enabled(this) || !ensureForeground()) {
+            stopSelfResult(startId)
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_RECONNECT -> reconnect()
             ACTION_INSTALL -> requestInstall(WatchInstallTarget.APP)
             ACTION_INSTALL_LOADER -> requestInstall(WatchInstallTarget.LOADER)
-            ACTION_VISIBLE -> {
-                onScreen = intent.getBooleanExtra(EXTRA_VISIBLE, true)
-                start()
-                // Nothing needs the link any more (a short visit with nothing playing): the loop parks it.
-                return START_STICKY
-            }
-            else -> start()
         }
-        return START_STICKY
+        if (linkJob?.isActive != true) linkJob = scope.launch { followLink() }
+        return START_NOT_STICKY
     }
 
-    private fun start() {
-        if (!WatchSettings.enabled(this)) {
-            stopSelf()
-            return
-        }
-        // A started service must enter the foreground once, even when the link is parked right after.
-        startInForeground()
-        if (linkJob == null) linkJob = scope.launch { followLink() }
+    private fun ensureForeground(): Boolean {
+        if (inForeground) return true
+        inForeground = tryWatchStart { startInForeground() }
+        return inForeground
     }
 
     /**
@@ -215,22 +256,34 @@ class WatchLinkService : Service() {
     private suspend fun followLink() {
         while (currentCoroutineContext().isActive) {
             if (linkWanted()) {
-                if (connectJob?.isActive != true) connectJob = scope.launch { runLink() }
+                if (connectJob?.isActive != true) {
+                    if (!withContext(Dispatchers.Main.immediate) { ensureForeground() }) {
+                        stopSelf()
+                        return
+                    }
+                    connectJob = scope.launch { runLink() }
+                }
                 // Wakes at once when playback stops; the timeout covers the slower reasons (the app leaving the
                 // screen, the watch going quiet, the test running out), which the next check notices.
-                withTimeoutOrNull(LINK_POLL_MS) { player.isPlaying.first { !it } }
+                if (player.isPlaying.value) {
+                    withTimeoutOrNull(LINK_POLL_MS) { player.isPlaying.first { !it } }
+                } else {
+                    delay(LINK_POLL_MS)
+                }
                 continue
             }
             connectJob?.cancel()
+            connectJob?.join()
             connectJob = null
-            park()
+            withContext(Dispatchers.Main.immediate) { if (!linkWanted()) park() }
             withTimeoutOrNull(LINK_POLL_MS) { player.isPlaying.first { it } }
         }
     }
 
     private fun linkWanted(): Boolean {
         if (!WatchSettings.enabled(this)) return false
-        if (player.isPlaying.value || onScreen || watchSelected) return true
+        if (player.isPlaying.value || onScreen || appActive || watchSelected) return true
+        if (WatchLinkState.status.value.pendingRoute != null) return true
         // The user asked for the link itself: an install, or Test connection.
         if (installRequest != null || installJob?.isActive == true) return true
         if (SystemClock.elapsedRealtime() < forcedUntil) return true
@@ -256,7 +309,17 @@ class WatchLinkService : Service() {
         }
     }
 
+    // Losing a private output must never send a playing song to the phone speaker.
+    private fun releaseWatch() {
+        if (!watchSelected && !mutedForWatch) return
+        watchSelected = false
+        player.setPlayingFromRemote(false)
+        muteLocal(false)
+    }
+
     private fun reconnect() {
+        if (ready) releaseWatch()
+        stream.stop()
         connectJob?.cancel()
         connectJob = null
         installJob?.cancel()
@@ -265,10 +328,11 @@ class WatchLinkService : Service() {
         channel?.let { runCatching { it.close() } }
         channel = null
         forcedUntil = SystemClock.elapsedRealtime() + TEST_HOLD_MS
-        start()
     }
 
     private fun stopLink() {
+        if (ready) releaseWatch()
+        stream.stop()
         connectJob?.cancel()
         connectJob = null
         installJob?.cancel()
@@ -279,7 +343,13 @@ class WatchLinkService : Service() {
         channel?.let { runCatching { it.close() } }
         channel = null
         book.clear()
-        WatchLinkState.reset()
+        WatchLinkState.update {
+            if (WatchSettings.enabled(this)) {
+                WatchLinkStatus(enabled = true, phase = WatchLinkPhase.STANDBY)
+            } else {
+                WatchLinkStatus()
+            }
+        }
         inForeground = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -290,7 +360,6 @@ class WatchLinkService : Service() {
     }
 
     override fun onDestroy() {
-        runCatching { stream.stop() }
         stopLink()
         scope.cancel()
         super.onDestroy()
@@ -301,7 +370,15 @@ class WatchLinkService : Service() {
     private suspend fun runLink() {
         var backoff = 1_000L
         while (currentCoroutineContext().isActive) {
-            val device = bondedWatch()
+            val device =
+                try {
+                    bondedWatch()?.also { deviceName = it.name }
+                } catch (_: SecurityException) {
+                    // Bluetooth permission can be revoked between discovery and the name lookup.
+                    deviceName = null
+                    setPhase(WatchLinkPhase.NO_PERMISSION)
+                    null
+                }
             if (device == null) {
                 if (WatchLinkState.status.value.phase != WatchLinkPhase.NO_PERMISSION) {
                     setPhase(WatchLinkPhase.ERROR, detail = "No bonded watch. Pair it once in Nothing X.")
@@ -309,22 +386,50 @@ class WatchLinkService : Service() {
                 delay(15_000)
                 continue
             }
-            deviceName = runCatching { device.name }.getOrNull()
             setPhase(WatchLinkPhase.CONNECTING)
             var link: WatchChannel? = null
             try {
                 link = WatchChannel(this, device)
                 link.open()
+                verifiedAt = 0L
+                appActive = false
+                lastRetry = 0L
+                wantArt = false
                 channel = link
                 WatchSettings.setAddress(this, device.address)
                 setPhase(WatchLinkPhase.CONNECTED)
+                lastNow = null
                 buildContent()
+                if (watchAppOpen(link)) send(link, "M1Y".encodeToByteArray(), "artwork preference")
                 backoff = 1_000L
                 coroutineScope {
                     launch { publishState(link) }
                     launch { followPlayback() }
+                    launch {
+                        var previous = player.volume.value
+                        player.volume.collect { level ->
+                            if (level == previous) return@collect
+                            previous = level
+                            if (watchSelected && stream.volume != level) {
+                                stream.volume = level.coerceIn(0f, 1f)
+                                if (stream.running) send(link, WatchProtocol.audioVolume((level * 100).roundToInt()), "volume")
+                            }
+                        }
+                    }
                     launch { ticker(link) }
                     launch { pollEvents(link) }
+                    launch {
+                        WatchLinkState.routeRequests.collect { choice ->
+                            if (channel !== link || WatchLinkState.status.value.installRunning) return@collect
+                            if (choice == null) {
+                                val open = stream.running || watchAppOpen(link)
+                                WatchLinkState.update { it.copy(canStream = open, routeFailed = false) }
+                                updateRoutes()
+                            } else {
+                                selectOutput(link, choice.id, choice)
+                            }
+                        }
+                    }
                     installRequest?.let { target ->
                         installRequest = null
                         installJob = launch { runInstall(link, target) }
@@ -342,7 +447,21 @@ class WatchLinkService : Service() {
                 installJob?.cancel()
                 installJob = null
                 installRequest = null
-                channel = null
+                if (link != null && channel === link) {
+                    if (appActive && currentCoroutineContext().isActive) {
+                        forcedUntil = SystemClock.elapsedRealtime() + WATCH_IDLE_MS
+                    }
+                    appActive = false
+                    artJob?.cancel()
+                    withContext(kotlinx.coroutines.NonCancellable) { stream.stopAndJoin() }
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
+                        if (channel === link) releaseWatch()
+                    }
+                    if (channel === link) channel = null
+                    WatchLinkState.update {
+                        it.copy(routes = emptyList(), selectedRoute = null, pendingRoute = null, canStream = false, lastFrameAt = 0L)
+                    }
+                }
                 runCatching { link?.close() }
             }
             delay(backoff)
@@ -375,7 +494,6 @@ class WatchLinkService : Service() {
             installJob = scope.launch { runInstall(current, target) }
         } else {
             installRequest = target
-            start()
         }
     }
 
@@ -388,9 +506,9 @@ class WatchLinkService : Service() {
             player.volume,
         ) { song, playing, position, duration, volume ->
             // Reading the artwork may fail or be slow: it must never take the link down with it.
-            val colour = song?.let { s -> runCatching { content?.colourOf(s) }.getOrNull() } ?: 0
-            nowColour = colour
-            nowPlaying(song, playing, position, duration, volume, colour)
+            val cover = song?.let { s -> runCatching { content?.coverOf(s) }.getOrNull() } ?: ArtworkColours.Sample(0)
+            nowCover = cover
+            nowPlaying(song, playing, position, duration, volume, cover)
         }.distinctUntilChanged()
             .collect { sendNow(link, it) }
     }
@@ -407,18 +525,92 @@ class WatchLinkService : Service() {
      * watch taps do not wait for the 10-second heartbeat.
      */
     private suspend fun pollEvents(link: WatchChannel) {
+        var lastProbeSlot = -1
+        var probeAfter = 0L
+        var missed = 0
         while (currentCoroutineContext().isActive) {
-            delay(250)
+            // Background discovery needs fewer radio wakeups than a live controller.
+            delay(if (link.metrolistSlot == null) 1000L else 250L)
+            check(link.connected) { "Watch disconnected" }
             // While audio flows the block frames themselves flush the watch's own frames (the stub drains after every
             // host frame, and the loader kicks it as soon as the app sends), so this poll is only for an idle link.
             // A PING during the stream is worse than useless: it is a frame on the same characteristic, and a block
             // whose write it got in the way of is 30 ms of the song the watch never plays. The one exception is a
             // stream with nothing to hand over: the watch's own frames (a stop, the crown) can only arrive on a frame
             // from here, so without this PING they would wait for the next block.
-            if (stream.running && !stream.idle()) continue
-            runCatching { link.ping() }
-                .onFailure { Log.w(TAG, "watch event poll failed", it) }
+            if (WatchLinkState.status.value.installRunning || (stream.running && !stream.idle())) continue
+            // A camera or other memory-intensive app can leave GATT nominally connected
+            // while no replies arrive. Let runLink replace the dead session.
+            val reply = runCatching { link.ping() }.getOrNull()
+            if (reply == null) {
+                check(++missed < 2) { "Watch stopped responding" }
+                continue
+            }
+            missed = 0
+            runCatching {
+                val status = reply
+                // A force close can drop the final leave command.
+                val available = status.first != 255 && status.second and 2 == 0
+                if (!available) lastProbeSlot = -1
+                if (link.metrolistSlot != null && (!available || link.metrolistSlot != status.first)) {
+                    routeLock.withLock {
+                        if (channel === link && link.metrolistSlot != null) {
+                            link.metrolistSlot = null
+                            endSession(link)
+                        }
+                    }
+                } else if (available && link.metrolistSlot == null && !WatchLinkState.status.value.installRunning &&
+                    (lastProbeSlot != status.first || SystemClock.elapsedRealtime() >= probeAfter)
+                ) {
+                    // Keep polling events, but avoid reading an unrelated app's header every 250 ms.
+                    lastProbeSlot = status.first
+                    probeAfter = SystemClock.elapsedRealtime() + 5000L
+                    if (watchAppOpen(link)) send(link, "M1Y".encodeToByteArray(), "artwork preference")
+                }
+            }.onFailure { Log.w(TAG, "watch event poll failed", it) }
         }
+    }
+
+    // Called under routeLock. A closed app cannot retain a live audio sink.
+    private suspend fun endSession(link: WatchChannel) {
+        appActive = false
+        verifiedAt = 0L
+        wantArt = false
+        artJob?.cancel()
+        withContext(Dispatchers.Main.immediate) { releaseWatch() }
+        link.metrolistSlot = null
+        stopWatchStream()
+        WatchLinkState.update { it.copy(canStream = false, lastFrameAt = 0L, buffering = false) }
+        updateRoutes()
+    }
+
+    private suspend fun attachPlayer(
+        link: WatchChannel,
+        fresh: Boolean,
+    ) = routeLock.withLock {
+        if (link !== channel || (appActive && !fresh) || link.metrolistSlot == null) return@withLock
+        if (fresh && watchSelected) {
+            // A previous session may have vanished without sending a goodbye.
+            withContext(Dispatchers.Main.immediate) { player.setPlayingFromRemote(false) }
+            stopWatchStream()
+        }
+        appActive = true
+        lastRetry = 0L
+        withContext(Dispatchers.Main.immediate) {
+            if (link === channel && !watchSelected &&
+                restoreWatchOutput(
+                    WatchSettings.prefersWatch(this@WatchLinkService),
+                    player.isPlaying.value,
+                    player.castState.value.isConnected,
+                )
+            ) {
+                stream.volume = player.volume.value
+                watchSelected = true
+                muteLocal(true)
+            }
+        }
+        send(link, "M1!".encodeToByteArray(), "playback controls")
+        sendOutputs(link)
     }
 
     private suspend fun handle(
@@ -430,27 +622,65 @@ class WatchLinkService : Service() {
             Log.w(TAG, "dropped watch frame (${frame.size} B): " + frame.joinToString("") { "%02X".format(it) })
             return
         }
+        if (link !== channel) return
+        if (command !is WatchProtocol.Command.StreamLeave && link.metrolistSlot == null && !watchAppOpen(link)) return
         Log.i(TAG, "watch command: $command")
         try {
-            WatchLinkState.update { it.copy(lastFrameAt = System.currentTimeMillis()) }
+            WatchLinkState.update { it.copy(lastFrameAt = System.currentTimeMillis(), canStream = true) }
             when (command) {
+                WatchProtocol.Command.AppOpened -> {
+                    attachPlayer(link, fresh = true)
+                    lastNow = null
+                    sendNow(link, snapshot())
+                    return
+                }
+
+                is WatchProtocol.Command.SetPlaying -> {
+                    routeLock.withLock {
+                        if (channel !== link || !appActive) return@withLock
+                        // A focus interruption can leave an old sender waiting on the previous audio sink.
+                        if (watchSelected && command.playing && !player.isPlaying.value) {
+                            stopWatchStream()
+                            lastRetry = 0L
+                        }
+                        withContext(Dispatchers.Main.immediate) { player.setPlayingFromRemote(command.playing) }
+                        if (watchSelected) {
+                            if (!command.playing) {
+                                stopWatchStream()
+                            } else if (player.isPlaying.value && !stream.running) {
+                                startWatchStream()
+                            }
+                        }
+                    }
+                    // Confirm redundant taps as well. The state flow publishes subsequent changes.
+                    lastNow = null
+                    sendNow(link, snapshot())
+                    return
+                }
+
+                is WatchProtocol.Command.Artwork -> {
+                    attachPlayer(link, fresh = false)
+                    softCover = command.blur
+                    wantArt = command.enabled
+                    shareCover(link)
+                    return
+                }
+
                 WatchProtocol.Command.Hello -> {
+                    attachPlayer(link, fresh = false)
+                    lastNow = null
                     sendNow(link, snapshot())
                     sendCategories(link)
-                    // A watch app that just started has no speaker open, so a song the watch is supposed to play would
-                    // stay silent until someone picked the output again. The hello says the app is there and listening.
-                    if (watchSelected && player.isPlaying.value && !stream.running) startWatchStream()
-                    // The stream is left alone: a hello also goes out after a missed heartbeat while the watch is
-                    // still playing, and restarting the blocks there would number them from 0 against a watch whose
-                    // ring is far ahead - every block dropped until the two caught up. A fresh watch app opens its
-                    // own speaker and says `R`, which is what restarts the stream.
+                    // A heartbeat carries no play intent.
                 }
 
                 is WatchProtocol.Command.Browse -> {
                     if (command.node == WatchProtocol.ROOT_NODE) sendCategories(link) else sendList(link, command.node)
                 }
 
-                is WatchProtocol.Command.Play -> play(link, command.node, command.index)
+                is WatchProtocol.Command.Play -> {
+                    play(link, command.node, command.index)
+                }
 
                 is WatchProtocol.Command.Transport -> {
                     // The player lives on the main thread and rejects calls from this background coroutine.
@@ -463,30 +693,70 @@ class WatchLinkService : Service() {
                     }
                 }
 
-                is WatchProtocol.Command.Like -> setLiked(command.on)
+                is WatchProtocol.Command.Like -> {
+                    setLiked(command.on)
+                }
 
-                is WatchProtocol.Command.Volume ->
+                is WatchProtocol.Command.Volume -> {
                     withContext(Dispatchers.Main.immediate) {
                         player.setVolumeFromRemote((command.level / 100f).coerceIn(0f, 1f))
                     }
+                }
 
-                WatchProtocol.Command.Queue -> sendQueue(link)
+                WatchProtocol.Command.Queue -> {
+                    sendQueue(link)
+                }
 
-                is WatchProtocol.Command.QueuePlay -> playQueue(link, command.index)
+                is WatchProtocol.Command.QueuePlay -> {
+                    playQueue(link, command.index)
+                }
 
-                is WatchProtocol.Command.Search -> search(link, command.query)
+                is WatchProtocol.Command.Search -> {
+                    search(link, command.query)
+                }
 
-                WatchProtocol.Command.Outputs -> sendOutputs(link)
+                WatchProtocol.Command.Outputs -> {
+                    sendOutputs(link, discover = true)
+                }
 
-                is WatchProtocol.Command.SelectOutput -> selectOutput(link, command.id)
+                WatchProtocol.Command.RecoverSpeaker -> {
+                    routeLock.withLock {
+                        // Requests sent during prebuffering can arrive after a seek already reopened the speaker.
+                        if (watchSelected && player.isPlaying.value && (!stream.running || stream.buffered())) reopenWatchStream()
+                    }
+                }
 
-                WatchProtocol.Command.Ready -> stream.ready()
+                is WatchProtocol.Command.Seek -> {
+                    withContext(Dispatchers.Main.immediate) {
+                        val duration = player.duration.value
+                        if (duration > 0) {
+                            lastNow = null
+                            player.seekToFromRemote(duration * command.percent / 100)
+                        }
+                    }
+                }
 
-                is WatchProtocol.Command.WatchVolume -> stream.volume = command.level / 100f
+                is WatchProtocol.Command.SelectOutput -> {
+                    selectOutput(link, command.id)
+                }
+
+                WatchProtocol.Command.Ready -> {
+                    Unit
+                }
+
+                // A late acknowledgement must never restart playback.
+
+                is WatchProtocol.Command.WatchVolume -> {
+                    if (watchSelected) {
+                        stream.volume = command.level / 100f
+                        withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(stream.volume) }
+                    }
+                }
 
                 WatchProtocol.Command.StreamLeave -> {
-                    watchSelected = false
-                    stopWatchStream()
+                    routeLock.withLock {
+                        if (channel === link) endSession(link)
+                    }
                 }
             }
             // Authoritative state after every command: the watch never keeps an optimistic value.
@@ -494,6 +764,10 @@ class WatchLinkService : Service() {
                 command !is WatchProtocol.Command.Browse &&
                 command !is WatchProtocol.Command.Queue &&
                 command !is WatchProtocol.Command.Search &&
+                // The service updates its position asynchronously. A snapshot here would echo
+                // the old position and throttle the new one during speaker playback.
+                command !is WatchProtocol.Command.Seek &&
+                command !is WatchProtocol.Command.SelectOutput &&
                 command !is WatchProtocol.Command.Outputs &&
                 command !is WatchProtocol.Command.Ready &&
                 command !is WatchProtocol.Command.WatchVolume &&
@@ -517,7 +791,7 @@ class WatchLinkService : Service() {
             position = player.currentPosition.value,
             duration = player.duration.value,
             volume = player.volume.value,
-            colour = nowColour,
+            cover = nowCover,
         )
 
     private fun nowPlaying(
@@ -526,7 +800,7 @@ class WatchLinkService : Service() {
         position: Long,
         duration: Long,
         volume: Float,
-        colour: Int,
+        cover: ArtworkColours.Sample,
     ): WatchProtocol.NowPlaying =
         WatchProtocol.NowPlaying(
             playing = playing,
@@ -535,10 +809,12 @@ class WatchLinkService : Service() {
             positionPercent = if (duration > 0L) ((position * 100L) / duration).toInt().coerceIn(0, 100) else 0,
             // While the watch plays the stream, the phone's own sink is muted and the level the user sees on the watch
             // is the stream's, set by the watch's crown.
-            volumePercent = (if (stream.running) stream.volume else volume).times(100f).roundToInt().coerceIn(0, 100),
+            volumePercent = (if (watchSelected) stream.volume else volume).times(100f).roundToInt().coerceIn(0, 100),
             title = song?.let { it.customTitle ?: it.title }.orEmpty(),
             artist = song?.artists?.joinToString(", ") { it.name }.orEmpty(),
-            colour = colour,
+            colour = cover.colour,
+            cover = cover.rows,
+            durationSeconds = (duration / 1000L).coerceIn(0L, 65535L).toInt(),
         )
 
     private suspend fun sendNow(
@@ -553,13 +829,68 @@ class WatchLinkService : Service() {
         if (stream.running &&
             last != null &&
             at - lastNowAt < NOW_MS &&
-            last.copy(positionPercent = now.positionPercent) == now
+            last.copy(positionPercent = now.positionPercent, volumePercent = now.volumePercent) == now
         ) {
             return
         }
+        val changed = last?.title != now.title || last.artist != now.artist || last.cover != now.cover || last.colour != now.colour
+        if (changed) artJob?.cancel()
         lastNow = now
         lastNowAt = at
         send(link, WatchProtocol.nowPlaying(now), "now playing")
+        // Separate extension so older watches can still parse the exact-length M1S frame.
+        if (last == null || last.title != now.title || last.artist != now.artist ||
+            last.durationSeconds != now.durationSeconds || last.cover != now.cover
+        ) {
+            val seconds = now.durationSeconds
+            send(link, WatchProtocol.duration(seconds, now.cover), "duration")
+        }
+        if (changed) {
+            val cover = nowCover
+            if (cover.rows == now.cover && cover.colour == now.colour && cover.roles.isNotEmpty()) {
+                send(link, WatchProtocol.theme(cover.roles), "player theme")
+            }
+            shareCover(link)
+        }
+    }
+
+    // One row at a time. Defer during seeks, priming and audio backlog.
+    @Synchronized
+    private fun shareCover(link: WatchChannel) {
+        if (link !== channel) return
+        val sample = nowCover
+        if (wantArt && artJob?.isActive == true && sendingCover === sample && sendingBlur == softCover) return
+        artJob?.cancel()
+        if (!wantArt) return
+        val pixels = sample.pixels ?: return
+        val blur = softCover
+        sendingCover = sample
+        sendingBlur = blur
+        artJob =
+            scope.launch {
+                val background = if (blur) WatchProtocol.blurredCover(pixels) else null
+                val rows = if (blur) 1 else 48
+                for (row in 0 until rows) {
+                    // The queue may never empty on slower links. A blur is only one frame.
+                    var waits = 0
+                    while (stream.running && !stream.idle() && !stream.artworkWindow()) {
+                        if (stream.buffered() && (blur || waits >= 8)) break
+                        if (blur && waits >= 20) break
+                        waits++
+                        if (channel !== link || !wantArt || nowCover !== sample) return@launch
+                        delay(60)
+                    }
+                    if (channel !== link || !wantArt || nowCover !== sample) break
+                    val packet = background ?: WatchProtocol.thumbnailRow(pixels, row)
+                    if (link.send(packet) < 0) {
+                        delay(350)
+                        if (channel !== link || !wantArt || nowCover !== sample) break
+                        if (!blur && stream.running && !stream.idle() && !stream.buffered()) break
+                        if (link.send(packet) < 0) break
+                    }
+                    if (stream.running && !blur) delay(90)
+                }
+            }
     }
 
     /** One frame to the watch; a failure is logged, never thrown at the link loop. */
@@ -568,28 +899,49 @@ class WatchLinkService : Service() {
         frame: ByteArray,
         what: String,
     ) {
-        runCatching { link.send(frame) }
-            .onFailure { Log.w(TAG, "sending $what failed (${frame.size} B)", it) }
+        runCatching {
+            if (link.send(frame) < 0 && link.metrolistSlot != null) Log.w(TAG, "Watch did not accept $what")
+        }.onFailure { Log.w(TAG, "sending $what failed (${frame.size} B)", it) }
     }
 
-    /**
-     * The watch's "Play on" page: what this phone can play on, and which one it uses now. `reopen` makes a phone that
-     * still has the watch as its output open its speaker again: the watch asks for this page when its speaker closed
-     * under it (a call, an alarm) or never opened, and the row it gets back cannot make sound by itself.
-     */
+    @Volatile private var verifiedAt = 0L
+
+    /** Browsing outputs must never reset the active audio stream. */
+    private suspend fun watchAppOpen(link: WatchChannel): Boolean {
+        if (link.metrolistSlot != null && verifiedAt != 0L && SystemClock.elapsedRealtime() - verifiedAt < 1500L) return true
+        val (slot, flags) = link.ping() ?: return false
+        if (slot == 255 || flags and 2 != 0) return false
+        val info = link.call(FirmwareChannel.INFO, byteArrayOf(slot.toByte())) ?: return false
+        if (info.size < 1 + WatchInstall.HEADER_SIZE || info[0].toInt() != 0) return false
+        return runCatching {
+            WatchInstall.parseHeader(info.copyOfRange(1, 1 + WatchInstall.HEADER_SIZE)).name.equals("metrolist", true)
+        }.getOrDefault(false).also {
+            if (it) {
+                link.metrolistSlot = slot
+                verifiedAt = SystemClock.elapsedRealtime()
+            }
+        }
+    }
+
+    private fun updateRoutes(): List<WatchOutput> {
+        val rows = outputs.list(player.castDevices.value, stream.running)
+        val active = selectedOutput(rows)
+        WatchLinkState.update { it.copy(routes = rows, selectedRoute = active) }
+        return rows
+    }
+
     private suspend fun sendOutputs(
         link: WatchChannel,
-        reopen: Boolean = true,
+        discover: Boolean = false,
     ) {
         // Cast discovery puts mDNS and DLNA on the local network, which Android asks the user about (a plain watch
         // tap must never raise that). Look around only when the app may already use the local network; a receiver
         // found later shows up on the next answer, not on this one.
-        if (Settings.shared.castEnabled && AndroidDeviceConnect.canUseLocalNetwork(this)) {
+        if (discover && Settings.shared.castEnabled && AndroidDeviceConnect.canUseLocalNetwork(this)) {
             runCatching { player.startCastDiscovery() }
         }
-        val rows = outputs.list(player.castDevices.value, stream.running)
+        val rows = updateRoutes()
         send(link, WatchProtocol.outputs(selectedOutput(rows), rows.map { it.toProtocol() }), "outputs")
-        if (reopen && watchSelected && player.isPlaying.value) reopenWatchStream()
     }
 
     private fun selectedOutput(rows: List<WatchOutput>): Int? {
@@ -608,60 +960,113 @@ class WatchLinkService : Service() {
     private suspend fun selectOutput(
         link: WatchChannel,
         id: Int,
-    ) {
-        val rows = outputs.list(player.castDevices.value, stream.running)
+        requested: WatchOutput? = null,
+    ) = routeLock.withLock {
+        if (channel !== link) return@withLock
+        val rows = updateRoutes()
         val picked = rows.firstOrNull { it.id == id }
-        if (picked == null) {
+        if (picked == null || selectedOutput(rows) == id ||
+            (requested != null && (requested.name != picked.name || requested.device?.id != picked.device?.id))
+        ) {
+            if (picked != null && id == WatchOutputs.ID_WATCH && watchSelected &&
+                player.isPlaying.value && !stream.running
+            ) {
+                lastRetry = 0L
+                startWatchStream()
+            }
+            if (picked != null && requested == null && selectedOutput(rows) == id) {
+                WatchSettings.rememberWatch(this, id == WatchOutputs.ID_WATCH)
+            }
             sendOutputs(link)
+            return@withLock
+        }
+        WatchLinkState.update { it.copy(pendingRoute = id, routeFailed = false) }
+        val leavingWatch = watchSelected && picked.kind != WatchProtocol.OUT_WATCH
+        try {
+            switchRoute(link, picked, requested != null)
+        } finally {
+            if (channel === link) {
+                updateRoutes()
+                val actual = WatchLinkState.status.value.selectedRoute
+                if (actual == id) WatchSettings.rememberWatch(this, id == WatchOutputs.ID_WATCH)
+                if (leavingWatch && !watchSelected) {
+                    // Keep local audio muted through the entire handoff. If a headset or
+                    // receiver disappeared, pause before releasing the local sink.
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
+                        if (channel === link) {
+                            if (actual != id) player.setPlayingFromRemote(false)
+                            muteLocal(false)
+                        }
+                    }
+                }
+                WatchLinkState.update { it.copy(pendingRoute = null, routeFailed = actual != id) }
+            }
+        }
+    }
+
+    private suspend fun switchRoute(
+        link: WatchChannel,
+        picked: WatchOutput,
+        fromPhone: Boolean,
+    ) {
+        val id = picked.id
+        if (fromPhone && id == WatchOutputs.ID_WATCH && !watchAppOpen(link)) {
+            WatchLinkState.update { it.copy(canStream = false) }
             return
         }
+        // disconnectCast restores the receiver position (zero when there is no receiver).
+        if (picked.kind != WatchProtocol.OUT_CAST && player.castState.value.isConnected) {
+            player.disconnectCast()
+            withTimeoutOrNull(3500L) { player.castState.first { !it.isConnected } } ?: return
+        }
         // The picker's row is the user's choice, not the stream's state: a paused song keeps the watch's row filled.
+        if (picked.kind == WatchProtocol.OUT_WATCH && !watchSelected) {
+            appActive = true
+            stream.volume = player.volume.value
+        }
         watchSelected = picked.kind == WatchProtocol.OUT_WATCH
         when (picked.kind) {
-            WatchProtocol.OUT_WATCH -> startWatchStream()
+            WatchProtocol.OUT_WATCH -> {
+                // Selecting the output and filling its buffer are separate. Keep the link
+                // reader free to process pause, seek and volume while the speaker primes.
+                lastRetry = 0L
+                if (player.isPlaying.value) {
+                    startWatchStream()
+                } else {
+                    withContext(Dispatchers.Main.immediate) { muteLocal(true) }
+                }
+            }
+
             WatchProtocol.OUT_CAST -> {
                 stopWatchStream()
-                player.castDevices.value.getOrNull(id - 100)?.let { player.castTo(it) }
+                player.castDevices.value
+                    .getOrNull(id - 100)
+                    ?.let { player.castTo(it) }
             }
+
             WatchProtocol.OUT_EARPHONES -> {
                 stopWatchStream()
-                player.disconnectCast()
                 // The platform keeps media on the headset while it is connected: the A2DP route is what really
                 // decides, and the device is named on the track as well for the platform to follow.
                 outputs.routeToEarphones(true)
                 routeTo(picked.device)
             }
+
             else -> {
                 stopWatchStream()
-                player.disconnectCast()
                 // The speaker is only reachable with A2DP off; naming it alone is a hint Android may ignore.
                 outputs.routeToEarphones(false)
                 routeTo(picked.device ?: outputs.speaker())
             }
         }
-        // The row's own action above already opened or closed the stream: the page must not open it a second time.
-        sendOutputs(link, reopen = false)
-        // The AudioTrack names its routed device a moment after it is asked to move, so the answer above can still be
-        // the old row. The phone's own outputs are told again once the route has settled, and the result is logged:
-        // that line is what says whether the sound really moved.
-        if (picked.kind != WatchProtocol.OUT_WATCH) {
-            scope.launch {
-                delay(ROUTE_SETTLE_MS)
-                if (picked.kind != WatchProtocol.OUT_CAST &&
-                    picked.device != null &&
-                    player.outputDeviceId() != picked.device.id
-                ) {
-                    // The AudioTrack did not take the hint (a sink rebuilt under it, or the platform kept the old
-                    // route): name the device once more, this time on the track that is playing now.
-                    routeTo(picked.device)
-                    delay(ROUTE_SETTLE_MS)
-                }
-                val settled = outputs.list(player.castDevices.value, stream.running)
-                val at = outputs.idFor(settled, player.outputDeviceId())
-                sendOutputs(link)
-                Log.i(TAG, "output $id settled on ${at ?: WatchOutputs.ID_PHONE} (device ${player.outputDeviceId()})")
+        // Poll actual routing only while it is changing. No delayed job can reapply an old request.
+        val timeout = if (picked.kind == WatchProtocol.OUT_CAST) 5000L else 1400L
+        withTimeoutOrNull(timeout) {
+            while (channel === link && selectedOutput(outputs.list(player.castDevices.value, stream.running)) != id) {
+                delay(70)
             }
         }
+        if (channel === link) sendOutputs(link)
     }
 
     /** Puts the phone's own audio on one device: its speaker, or the headset the row means. */
@@ -675,15 +1080,17 @@ class WatchLinkService : Service() {
      * does not hear the song twice, and the tap starts feeding the stream.
      */
     private suspend fun startWatchStream() {
-        if (stream.running) return
-        // A pause keeps the phone's own sink muted, so only the first start saves the level it has to give back.
-        if (mutedVolume == null) {
-            mutedVolume = player.volume.value
-            withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(0f) }
-        }
-        // A stream is about thirty block frames a second, each answered: the default interval is not enough for that.
+        if (stream.running || !watchSelected || !appActive) return
         channel?.linkSpeed(true)
-        stream.open()
+        withContext(Dispatchers.Main.immediate) {
+            if (watchSelected) {
+                if (player.isPlaying.value) {
+                    WatchLinkState.update { it.copy(routeFailed = false) }
+                    stream.open()
+                }
+                muteLocal(true)
+            }
+        }
     }
 
     /**
@@ -691,7 +1098,7 @@ class WatchLinkService : Service() {
      * closed, or one that never opened, answers no credit, so the loop alone cannot bring the sound back.
      */
     private suspend fun reopenWatchStream() {
-        stream.stop()
+        stream.stopAndJoin()
         startWatchStream()
     }
 
@@ -701,28 +1108,25 @@ class WatchLinkService : Service() {
      * it again from block 0, which is what `ready` means on both sides.
      */
     private suspend fun followPlayback() {
-        player.isPlaying.collectLatest { playing ->
-            // Media3 drops `isPlaying` while it buffers: only a pause that lasts is worth a restart.
-            delay(PLAY_SETTLE_MS)
-            if (!watchSelected) return@collectLatest
-            if (playing && !stream.running) {
-                startWatchStream()
-            } else if (!playing && stream.running) {
-                stopWatchStream()
+        player.isPlaying.collect { playing ->
+            if (!playing) delay(PLAY_SETTLE_MS)
+            routeLock.withLock {
+                if (!watchSelected || playing != player.isPlaying.value) return@withLock
+                if (playing) startWatchStream() else stopWatchStream()
             }
         }
     }
 
     private suspend fun stopWatchStream() {
-        if (!stream.running) return
-        stream.stop()
+        val active = stream.running
+        stream.stopAndJoin()
         channel?.linkSpeed(false)
+        if (!active) return
         // The watch keeps its speaker open (and reports credit every 250 ms) until it hears so: a stream stopped only
         // on this side would come back on the next credit.
-        channel?.let { link -> runCatching { link.send(WatchProtocol.audioStop()) } }
-        val restore = mutedVolume
-        mutedVolume = null
-        if (restore != null) withContext(Dispatchers.Main.immediate) { player.setVolumeFromRemote(restore) }
+        channel?.let { link ->
+            runCatching { link.send(WatchProtocol.audioStop()) }
+        }
     }
 
     private suspend fun sendCategories(link: WatchChannel) {
@@ -781,7 +1185,9 @@ class WatchLinkService : Service() {
      */
     private suspend fun sendQueue(link: WatchChannel) {
         val songs = player.queueSongs.value.take(WatchProtocol.MAX_ITEMS)
-        val current = player.queueState.value.currentIndex.coerceIn(0, (songs.size - 1).coerceAtLeast(0))
+        val current =
+            player.queueState.value.currentIndex
+                .coerceIn(0, (songs.size - 1).coerceAtLeast(0))
         Log.i(TAG, "sending queue: ${songs.size} entries, current $current")
         send(link, WatchProtocol.queueBegin(songs.size, current), "queue begin")
         var start = 0
@@ -1017,8 +1423,9 @@ class WatchLinkService : Service() {
                 }
             }
 
-            val end = link.call(FirmwareChannel.END, byteArrayOf(0))
-                ?: throw IllegalStateException("watch did not answer END")
+            val end =
+                link.call(FirmwareChannel.END, byteArrayOf(0))
+                    ?: throw IllegalStateException("watch did not answer END")
             if (end[0].toInt() != 0) {
                 throw IllegalStateException(WatchInstall.statusName(end[0].toInt() and 255))
             }
@@ -1026,7 +1433,8 @@ class WatchLinkService : Service() {
             setInstallState(target, "Verifying $what")
             val verify = link.call(FirmwareChannel.INFO, byteArrayOf(slot.toByte()))
             val installed =
-                verify?.takeIf { it.size > 1 && it[0].toInt() == 0 }
+                verify
+                    ?.takeIf { it.size > 1 && it[0].toInt() == 0 }
                     ?.let { WatchInstall.parseHeader(it.copyOfRange(1, minOf(it.size, 1 + WatchInstall.HEADER_SIZE))) }
             if (installed == null || installed.name != header.name || installed.version != header.version) {
                 throw IllegalStateException(
@@ -1165,9 +1573,6 @@ class WatchLinkService : Service() {
     }
 
     private fun startInForeground() {
-        // start() runs again on every visible or playing change; the notification is already up then.
-        if (inForeground) return
-        inForeground = true
         val notification: Notification =
             NotificationCompat
                 .Builder(this, CHANNEL_ID)
@@ -1196,9 +1601,6 @@ class WatchLinkService : Service() {
 
         /** The shortest gap between two now-playing frames while the watch plays the stream. */
         private const val NOW_MS = 3_000L
-
-        /** How long the AudioTrack has to report the device it moved to before the watch is told which row is in use. */
-        private const val ROUTE_SETTLE_MS = 900L
 
         /** How long a play-state change has to last before the stream follows it (Media3 blips while buffering). */
         private const val PLAY_SETTLE_MS = 250L
@@ -1263,7 +1665,7 @@ class WatchLinkService : Service() {
             val service = Intent(context, WatchLinkService::class.java).setAction(ACTION_VISIBLE).putExtra(EXTRA_VISIBLE, shown)
             // Leaving the screen is sent from onStop, where a foreground-service start would be refused or crash.
             if (shown) {
-                ContextCompat.startForegroundService(context, service)
+                dispatch(context, service)
             } else {
                 runCatching { context.startService(service) }
             }
@@ -1285,12 +1687,40 @@ class WatchLinkService : Service() {
             intent(context, ACTION_INSTALL_LOADER)
         }
 
+        private fun dispatch(
+            context: Context,
+            service: Intent,
+        ) {
+            if (!tryWatchStart { ContextCompat.startForegroundService(context, service) }) {
+                WatchLinkState.update { it.copy(phase = WatchLinkPhase.STANDBY, pendingRoute = null) }
+            }
+        }
+
         private fun intent(
             context: Context,
             action: String,
         ) {
             val service = Intent(context, WatchLinkService::class.java).setAction(action)
-            ContextCompat.startForegroundService(context, service)
+            dispatch(context, service)
         }
     }
 }
+
+// ForegroundServiceStartNotAllowedException is an IllegalStateException.
+// Both the caller and the service can lose eligibility during a lifecycle change.
+internal inline fun tryWatchStart(start: () -> Unit): Boolean =
+    try {
+        start()
+        true
+    } catch (_: IllegalStateException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+
+// Never take an active song or cast session away from its existing output.
+internal fun restoreWatchOutput(
+    preferred: Boolean,
+    playing: Boolean,
+    casting: Boolean,
+): Boolean = preferred && !playing && !casting

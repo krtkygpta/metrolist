@@ -45,6 +45,17 @@ internal object WatchAudioTap {
     var channels: Int = 0
         private set
 
+    @Volatile
+    var epoch = 0
+        private set
+
+    fun flush() =
+        synchronized(lock) {
+            read = 0
+            size = 0
+            epoch++
+        }
+
     fun configure(
         rate: Int,
         channelCount: Int,
@@ -56,9 +67,10 @@ internal object WatchAudioTap {
             // Half a second of the player's PCM. The stream reads it every few ms, so a whole second here was only a
             // second of sound the watch would keep playing after the song was paused - but a quarter second dropped
             // audio whenever the phone stalled for a moment, and a dropped buffer is a hole in the song.
-            samples = ShortArray((rate * channelCount / 2).coerceAtLeast(1))
+            samples = ShortArray((rate / 2).coerceAtLeast(1) * channelCount)
             read = 0
             size = 0
+            epoch++
         }
     }
 
@@ -68,6 +80,7 @@ internal object WatchAudioTap {
     ) {
         if (!enabled || count <= 0) return
         synchronized(lock) {
+            if (!enabled) return
             val capacity = samples.size
             if (capacity == 0) return
             // Only the newest `capacity` samples can matter: the rest is older than the ring itself.
@@ -77,7 +90,7 @@ internal object WatchAudioTap {
                 if (capacity - size <= 0) {
                     // The stream is behind the player: give up the oldest sound in chunks instead of the newest, so
                     // the ring follows the song and can take what just arrived.
-                    val drop = minOf(capacity / 4, size)
+                    val drop = minOf(capacity / 4 / channels * channels, size)
                     if (drop <= 0) break
                     read = (read + drop) % capacity
                     size -= drop
@@ -95,9 +108,12 @@ internal object WatchAudioTap {
     }
 
     /** Copies up to `dest.size` samples out, oldest first; returns how many. */
-    fun read(dest: ShortArray): Int {
+    fun read(
+        dest: ShortArray,
+        expectedEpoch: Int = epoch,
+    ): Int {
         synchronized(lock) {
-            if (size == 0) return 0
+            if (epoch != expectedEpoch || size == 0) return 0
             var n = minOf(dest.size, size)
             // Whole frames only: a read that stopped between a left and a right sample would shift every pair after
             // it, and the downmix would average the wrong two channels for the rest of the song.
@@ -116,38 +132,38 @@ internal object WatchAudioTap {
         }
     }
 
-    fun clear() {
-        synchronized(lock) {
-            read = 0
-            size = 0
-        }
-    }
+    fun clear() = flush()
 }
 
 /** Media3's tee: the player's last PCM stage before the sink, read and passed through untouched. */
 @OptIn(UnstableApi::class)
-internal class WatchTeeAudioProcessor : BaseAudioProcessor() {
+internal class WatchTeeAudioProcessor(
+    private val active: () -> Boolean,
+) : BaseAudioProcessor() {
     private var scratch = ShortArray(0)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) return AudioProcessor.AudioFormat.NOT_SET
-        WatchAudioTap.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
         return inputAudioFormat
+    }
+
+    override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
+        if (WatchAudioTap.enabled && active()) WatchAudioTap.flush()
     }
 
     override fun queueInput(inputBuffer: java.nio.ByteBuffer) {
         val size = inputBuffer.remaining()
         if (size == 0) return
-        val count = size / 2
-        if (scratch.size < count) scratch = ShortArray(count)
-        // Media3 PCM buffers use the native byte order, which the short view inherits.
-        inputBuffer.order(ByteOrder.nativeOrder()).asShortBuffer().get(scratch, 0, count)
-        inputBuffer.position(inputBuffer.limit())
-        if (WatchAudioTap.enabled) WatchAudioTap.write(scratch, count)
+        // A preloaded player can be decoding at the same time. Only the active player owns the tap.
+        if (WatchAudioTap.enabled && active()) {
+            val count = size / 2
+            if (scratch.size < count) scratch = ShortArray(count)
+            inputBuffer.order(ByteOrder.nativeOrder()).asShortBuffer().get(scratch, 0, count)
+            WatchAudioTap.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+            WatchAudioTap.write(scratch, count)
+        }
         val output = replaceOutputBuffer(size)
-        // The tee copies: the samples go on to the sink unchanged.
-        output.order(ByteOrder.nativeOrder()).asShortBuffer().put(scratch, 0, count)
-        output.position(count * 2)
+        output.put(inputBuffer)
         output.flip()
     }
 }
@@ -202,7 +218,12 @@ internal class WatchOutputs(
         watching: Boolean,
     ): List<WatchOutput> {
         val rows = ArrayList<WatchOutput>(WatchProtocol.MAX_OUTPUTS)
-        rows += WatchOutput(ID_PHONE, WatchProtocol.OUT_PHONE, "This phone", 0x5AEB, speaker())
+        val phoneName =
+            runCatching {
+                android.provider.Settings.Global
+                    .getString(context.contentResolver, "device_name")
+            }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL
+        rows += WatchOutput(ID_PHONE, WatchProtocol.OUT_PHONE, phoneName, 0x5AEB, speaker())
         audioDevices().forEachIndexed { index, device ->
             if (rows.size < WatchProtocol.MAX_OUTPUTS - 2) {
                 rows +=
@@ -239,11 +260,13 @@ internal class WatchOutputs(
      * the speaker and only the player's own preferred device can move the sound off the headset.
      */
     fun speaker(): AudioDeviceInfo? =
-        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        audio
+            .getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
 
     private fun audioDevices(): List<AudioDeviceInfo> =
-        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        audio
+            .getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .filter { it.type in EARPHONE_TYPES }
             .sortedBy { it.id }
 
@@ -271,7 +294,13 @@ internal class WatchOutputs(
     private fun deviceName(device: AudioDeviceInfo): String {
         // A Bluetooth name needs BLUETOOTH_CONNECT: without it the getter throws, and one row without a name must not
         // cost the watch the whole list.
-        val name = runCatching { device.productName?.toString()?.trim().orEmpty() }.getOrNull().orEmpty()
+        val name =
+            runCatching {
+                device.productName
+                    ?.toString()
+                    ?.trim()
+                    .orEmpty()
+            }.getOrNull().orEmpty()
         if (name.isNotEmpty()) return name
         return when (device.type) {
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth"
@@ -280,5 +309,4 @@ internal class WatchOutputs(
             else -> "Headphones"
         }
     }
-
 }

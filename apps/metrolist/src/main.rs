@@ -1,13 +1,17 @@
 //! Metrolist Remote: browse and play your Metrolist (YouTube Music) library from the watch, and control the phone's
-//! playback. The watch never plays audio and never sees the account: it names a node to browse and an item to play,
-//! and the Metrolist app on the phone does the rest over the app channel (`ANDROID_COMPANION.md`).
+//! playback. The phone handles the account and media decoding; it can also stream audio to the watch speaker.
+//! Browsing, playback controls and audio blocks use the app channel (`ANDROID_COMPANION.md`).
 //!
 //! Screens: the start screen (Controller, Metrolist), the player, the phone's queue, the root categories and one
 //! node's folders or songs. The crown steps the phone's volume, as the volume screen's buttons do. Back is the app's own
 //! (`own_back`): it walks the browse chain and leaves from the start screen; from the queue it returns to the player.
 //! The app is also a watch page (`app_features!(PAGE)`): there it shows the player alone, and the watch keeps the
 //! keys.
-#![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
+#![cfg_attr(
+    any(target_os = "none", wp2_sim),
+    no_main,
+    cfg_attr(target_os = "none", no_std)
+)]
 
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod audio;
@@ -27,10 +31,12 @@ mod device {
     use crate::audio;
     use crate::model::*;
     use crate::screens::{self, Kind, Screen};
-    use cmf_wp2_app::lv::{Batch, Lv, ROOT};
-    use cmf_wp2_app::{
-        Api, BUTTON, CROWN, LV, MESSAGE, MSG_MAX, PAUSE, RESUME,
-    };
+    use cmf_wp2_app::lv::{Batch, Lv, Prop, ROOT};
+    use cmf_wp2_app::{Api, BUTTON, CROWN, LV, MESSAGE, MSG_MAX, PAUSE, RESUME};
+
+    // The loader reads images in place. This single event loop detaches the image
+    // before writing row zero, and only attaches it after all 48 rows arrive.
+    static mut ART: screens::Artwork = [0; 68 * 68];
 
     cmf_wp2_app::entry!(main);
     cmf_wp2_app::app_icon!();
@@ -56,7 +62,7 @@ mod device {
     /// How long after a speaker the loader closed the watch may try to open it again.
     const REOPEN_MS: u32 = 2000;
     /// Where the volume screen's slider starts (0..=VOL_STEPS), until the user moves it.
-    const VOL_START: u8 = 8;
+    const VOL_START: u8 = 50;
     /// The widget card's value: 39 bytes, the stub's limit.
     const WIDGET_VALUE: usize = 40;
 
@@ -91,8 +97,6 @@ mod device {
         play_pending: Option<u32>,
         /// The category version the browse page was built from.
         root_seen: u8,
-        /// The artwork colour the player's glow was drawn from: a colour the phone repeats is not written again.
-        last_colour: u16,
         /// The title the label was last given. Writing it restarts the marquee, and the phone repeats the same title
         /// with every progress frame, so it is written only when it really changed.
         title_seen: [u8; TITLE_MAX],
@@ -113,15 +117,36 @@ mod device {
         queue_seen: u8,
         /// The `output_version` the "Play on" page was last drawn from.
         out_seen: u8,
+        switch_until: Option<u32>,
         /// The phone's stream to this watch, when the watch is the output.
         aud: audio::Stream,
         /// The search screen's query, as typed on the app's own keyboard. Kept when the screen is left, so a second
         /// search starts from the last one.
         query: [u8; SEARCH_MAX],
         qlen: u8,
-        /// The volume screen's own track (0..=VOL_STEPS): fifteen steps of the phone's own volume, which the watch
+        caret: u8,
+        last_turn: Option<u32>,
+        primary: u16,
+        palette_dirty: bool,
+        speaker_deadline: u32,
+        explicit_play: bool,
+        palette_seed: u16,
+        roles: [u16; 5],
+        eq_save: Option<u32>,
+        /// The volume screen's own track (0..=VOL_STEPS): a percentage of the phone's own volume, which the watch
         /// sets with `M1v` and reads back from the `S` frame.
         vol_level: u8,
+        volume_until: Option<u32>,
+        seek: Option<u8>,
+        drag_until: Option<u32>,
+        erase_at: Option<u32>,
+        pending_pulse: Option<u32>,
+        last_tick: Option<u32>,
+        duration: u16,
+        tint: u16,
+        layout: screens::Layout,
+        art_rows: u8,
+        cover: screens::Cover,
         /// The widget card's last written value, so a NAND write happens only when the track really changed.
         widget_value: [u8; WIDGET_VALUE],
         widget_len: u8,
@@ -142,14 +167,44 @@ mod device {
 
         /// Replaces the screen by the one of `kind`, built from the model.
         fn go(&mut self, kind: Kind) {
+            self.volume_until = None;
+            self.switch_until = None;
+            if self.eq_save.take().is_some() {
+                self.save_settings();
+            }
+            self.seek = None;
+            self.erase_at = None;
+            self.last_turn = None;
+            self.tint = screens::track_seed(self.m);
+            let player = kind == Kind::Controller && self.m.connected;
+            screens::apply_colors(self.layout, player, self.primary, self.roles);
+            let _ = self
+                .b
+                .style(ROOT, Prop::TextColor, 0, screens::foreground());
             let mut qbuf = [0u8; SEARCH_MAX];
             let qn = self.qlen as usize;
             qbuf[..qn].copy_from_slice(&self.query[..qn]);
             let query = core::str::from_utf8(&qbuf[..qn]).unwrap_or("");
-            let App { b, lv, s, m, vol_level, .. } = self;
+            let App {
+                b,
+                lv,
+                s,
+                m,
+                vol_level,
+                ..
+            } = self;
             let vol = *vol_level;
-            let mut flush = |b: &mut Batch| b.submit(lv);
-            if screens::leave(b, s).is_ok() {
+            let eq = self.aud.eq;
+            let gains = self.aud.settings();
+            let aud = &mut self.aud;
+            let mut flush = |b: &mut Batch| {
+                if aud.waiting() {
+                    aud.pump(self.api);
+                }
+                b.submit(lv)
+            };
+            // Finish deleting old images before reusing their pixel buffer.
+            if screens::leave(b, s).and_then(|_| flush(b)).is_ok() {
                 // The page is gone even if the next build fails: never keep a handle that may be reused.
                 s.page = ROOT;
                 s.title = ROOT;
@@ -162,12 +217,43 @@ mod device {
                 s.query = ROOT;
                 s.out_btn = ROOT;
                 s.key_count = 0;
+            } else {
+                return;
             }
             let built = match kind {
+                Kind::Controller | Kind::Browse | Kind::List | Kind::Devices | Kind::Queue
+                    if !m.connected =>
+                {
+                    screens::empty_view(
+                        b,
+                        &mut flush,
+                        kind,
+                        "Waiting for phone",
+                        "Open Metrolist on your phone",
+                        true,
+                        !self.on_page || kind != Kind::Controller,
+                    )
+                }
                 Kind::Home => screens::home(b, &mut flush),
-                Kind::Controller => screens::controller(b, &mut flush, m),
+                Kind::Controller => screens::controller(
+                    b,
+                    &mut flush,
+                    m,
+                    self.layout,
+                    self.cover,
+                    self.palette_seed,
+                    self.roles,
+                    if self.layout.request() != 0 && self.art_rows == 48 {
+                        Some(unsafe { &*core::ptr::addr_of!(ART) })
+                    } else {
+                        None
+                    },
+                ),
+                Kind::Equalizer => screens::equalizer(b, &mut flush, eq, gains),
+                Kind::Colors => screens::colors_page(b, &mut flush, self.layout),
+                Kind::Style => screens::style_page(b, &mut flush, self.layout),
                 Kind::Queue => screens::queue(b, &mut flush, m),
-                Kind::Volume => screens::volume(b, &mut flush, vol),
+                Kind::Volume => screens::volume(b, &mut flush, vol, eq),
                 Kind::Browse => screens::browse(b, &mut flush, m),
                 Kind::List => screens::list(b, &mut flush, m),
                 Kind::Search => screens::search(b, &mut flush, query),
@@ -175,13 +261,17 @@ mod device {
             };
             if let Ok(next) = built {
                 *s = next;
-            } else if let Ok(fallback) = screens::notice(b, &mut flush) {
-                // A loader without bitmap assets refuses the player's image records before any record runs.
-                *s = fallback;
+            } else {
+                b.clear();
+                if let Ok(fallback) = screens::notice(b, &mut flush) {
+                    *s = fallback;
+                }
+            }
+            if s.kind == Kind::Controller {
+                let _ = screens::timeline(b, s, m.now.pos, self.duration);
             }
             let _ = b.submit(lv);
             self.last_now = self.m.now_version;
-            self.last_colour = self.m.now.colour;
             self.root_seen = self.m.root_version;
             self.out_seen = self.m.output_version;
             // The build wrote the title: remember it so the first refresh does not restart a marquee.
@@ -190,23 +280,52 @@ mod device {
             self.title_seen[..n].copy_from_slice(&self.m.now.title[..n]);
             self.title_len = n as u8;
             self.roll_reset();
+
+            if kind == Kind::Search {
+                self.draw_query();
+            }
             self.widget();
         }
 
         /// The labels the phone can change without a rebuild.
         fn refresh(&mut self) {
-            if self.s.kind != Kind::Controller {
+            if self.s.kind != Kind::Controller || self.s.play == ROOT {
                 return;
             }
             let alive = self.m.alive(self.now());
             let s = self.s;
             let m = &*self.m;
             let n = (m.now.tlen as usize).min(TITLE_MAX);
-            let new_title = n != self.title_len as usize || self.title_seen[..n] != m.now.title[..n];
+            let new_title =
+                n != self.title_len as usize || self.title_seen[..n] != m.now.title[..n];
             let mut flush = |b: &mut Batch| b.submit(&self.lv);
-            let _ = screens::show_now(&mut self.b, &mut flush, &s, m, true);
-            let artist = if alive { m.now.artist() } else { "Waiting for phone" };
-            let _ = self.b.text(s.artist, artist);
+            if self.seek.is_some() {
+                return;
+            }
+            if self.tint != screens::track_seed(m) {
+                self.tint = screens::track_seed(m);
+                self.cover = [0; 4];
+                if self.layout.theme != 1 {
+                    let _ = screens::background(
+                        &mut self.b,
+                        &mut flush,
+                        &s,
+                        None,
+                        self.cover,
+                        screens::theme_seed(self.m, self.s.mode),
+                    );
+                }
+            }
+            let _ = screens::show_now(&mut self.b, &mut flush, &s, m, false);
+            let _ = screens::timeline(&mut self.b, &s, m.now.pos, self.duration);
+            let artist = if alive {
+                m.now.artist()
+            } else {
+                "Waiting for phone"
+            };
+            if self.volume_until.is_none() {
+                let _ = self.b.text(s.artist, artist);
+            }
             if new_title {
                 let _ = screens::show_track(&mut self.b, &s, m.now.title());
             }
@@ -223,12 +342,15 @@ mod device {
 
         /// Only the player's title can scroll, and only when it is wider than its box.
         fn rolling(&self) -> bool {
-            self.s.kind == Kind::Controller && screens::title_rolls(self.m.now.title())
+            self.s.play != ROOT
+                && self.s.kind == Kind::Controller
+                && screens::title_width(self.m.now.title()) > self.s.title_width
         }
 
         /// How far the title has to slide for its end to come into the box.
         fn roll_span(&self) -> i16 {
-            (screens::title_width(self.m.now.title()) - screens::TITLE_BOX).clamp(0, i16::MAX as i32) as i16
+            (screens::title_width(self.m.now.title()) - self.s.title_width)
+                .clamp(0, i16::MAX as i32) as i16
         }
 
         /// Back to the beginning, with the pause that lets it be read.
@@ -259,13 +381,23 @@ mod device {
             let s = self.s;
             let _ = screens::roll_to(&mut self.b, &s, self.roll_x);
             let _ = self.b.submit(&self.lv);
-            self.roll_at = now.wrapping_add(if self.roll_hold { ROLL_HOLD_MS } else { ROLL_MS });
+            self.roll_at = now.wrapping_add(if self.roll_hold {
+                ROLL_HOLD_MS
+            } else {
+                ROLL_MS
+            });
         }
 
         // ---- the phone ----
 
+        fn request_art(&mut self) {
+            let mode = self.layout.request();
+            self.send(&[b'M', b'1', b'Y', mode]);
+        }
+
         fn hello(&mut self) {
             self.send(&Model::hello_frame());
+            self.request_art();
             self.heard = false;
             let gap = (HELLO_MS << self.tries.min(3)).min(HELLO_MAX_MS);
             self.tries = self.tries.saturating_add(1);
@@ -291,7 +423,11 @@ mod device {
         fn enter_controller(&mut self, from_list: bool) {
             self.back_to_list = from_list && self.m.list_ready;
             self.go(Kind::Controller);
-            self.hello_now();
+            if !self.m.alive(self.now()) {
+                self.hello_now();
+            } else if self.layout.request() != 0 && self.art_rows < 48 {
+                self.request_art();
+            }
         }
 
         /// Ask the phone for the queue; the screen is drawn again when it is complete (`queue_ready`).
@@ -303,7 +439,9 @@ mod device {
         /// device, the watch itself.
         fn enter_outputs(&mut self) {
             self.go(Kind::Devices);
-            self.hello_now();
+            if !self.m.alive(self.now()) {
+                self.hello_now();
+            }
             let frame = Model::outputs_frame();
             self.send(&frame);
         }
@@ -313,19 +451,36 @@ mod device {
         fn stream(&mut self, msg: &[u8]) -> bool {
             match msg[2] {
                 STREAM_OPEN if msg.len() == 5 => {
+                    self.reopen_at = self.now().wrapping_add(REOPEN_MS);
+                    self.speaker_deadline = self.now().wrapping_add(4000);
                     self.aud.open(self.api, msg[3], msg[4] != 0);
+                    self.aud.reserve(self.api);
+                    if self.s.kind == Kind::Devices
+                        && !self.m.playing_on_watch()
+                        && self.switch_until.is_none()
+                    {
+                        self.switch_until = Some(self.now().wrapping_add(6000));
+                        let _ = self.b.text(self.s.title, "Linking");
+                        let _ = self.b.submit(&self.lv);
+                    }
                     true
                 }
                 STREAM_BLOCK if msg.len() > 5 => {
                     let seq = u16::from_le_bytes([msg[3], msg[4]]);
+                    self.speaker_deadline = self.now().wrapping_add(4000);
                     self.aud.block(self.api, seq, &msg[5..]);
                     true
                 }
                 STREAM_VOLUME if msg.len() == 4 => {
                     self.aud.set_volume(msg[3]);
+                    self.vol_level = self.aud.volume();
+                    if self.s.kind == Kind::Volume {
+                        self.refresh_volume();
+                    }
                     true
                 }
                 STREAM_STOP if msg.len() == 3 => {
+                    self.reopen_at = self.now().wrapping_add(REOPEN_MS);
                     self.aud.stop(self.api);
                     true
                 }
@@ -347,7 +502,9 @@ mod device {
         fn enter_search(&mut self) {
             self.back_to_list = false;
             self.go(Kind::Search);
-            self.hello_now();
+            if !self.m.alive(self.now()) {
+                self.hello_now();
+            }
         }
 
         fn push_query(&mut self, c: u8) {
@@ -355,11 +512,17 @@ mod device {
             if n >= SEARCH_MAX {
                 return;
             }
-            // One space between words, never at the start: both are only noise to the search.
-            if c == b' ' && (n == 0 || self.query[n - 1] == b' ') {
+            let pos = self.caret as usize;
+            if c == b' '
+                && (pos == 0
+                    || self.query[pos - 1] == b' '
+                    || self.query.get(pos) == Some(&b' ') && pos < n)
+            {
                 return;
             }
-            self.query[n] = c;
+            self.query.copy_within(pos..n, pos + 1);
+            self.query[pos] = c;
+            self.caret += 1;
             self.qlen += 1;
         }
 
@@ -392,20 +555,181 @@ mod device {
             self.play_pending = None;
         }
 
-        fn phone(&mut self, msg: &[u8]) {
-            let now = self.now();
-            if msg.len() >= 3 && self.stream(msg) {
+        fn clear_art(&mut self) {
+            let visible = self.art_rows == 48 && self.s.kind == Kind::Controller;
+            self.art_rows = 0;
+            if visible {
+                self.refresh_art();
+            }
+        }
+
+        fn refresh_art(&mut self) {
+            if self.s.play == ROOT {
                 return;
             }
+            let px: Option<&'static screens::Artwork> = if self.art_rows == 48 {
+                Some(unsafe { &*core::ptr::addr_of!(ART) })
+            } else {
+                None
+            };
+            if self.layout.theme == 1 {
+                let _ = screens::background(
+                    &mut self.b,
+                    &mut |b| b.submit(&self.lv),
+                    &self.s,
+                    px,
+                    self.cover,
+                    screens::theme_seed(self.m, self.s.mode),
+                );
+            }
+            if self.layout.artwork {
+                let _ = screens::set_art(&mut self.b, &mut self.s, px, self.m.now.title());
+            }
+            let _ = self.b.submit(&self.lv);
+            self.roll_reset();
+        }
+
+        fn phone(&mut self, msg: &[u8]) {
+            let now = self.now();
+            if let [b'M', b'1', b'T', lo, hi, extra @ ..] = msg {
+                self.duration = u16::from_le_bytes([*lo, *hi]);
+                let old_cover = self.cover;
+                if !matches!(extra.len(), 0 | 8) {
+                    return;
+                }
+                self.cover = [0; 4];
+                if extra.len() == 8 {
+                    for (out, pair) in self.cover.iter_mut().zip(extra.chunks_exact(2)) {
+                        *out = u16::from_le_bytes([pair[0], pair[1]]);
+                    }
+                }
+                if self.s.kind == Kind::Controller {
+                    if self.s.play != ROOT
+                        && old_cover != self.cover
+                        && self.layout.theme == 1
+                        && self.art_rows != 48
+                    {
+                        let _ = screens::background(
+                            &mut self.b,
+                            &mut |b| b.submit(&self.lv),
+                            &self.s,
+                            None,
+                            self.cover,
+                            screens::theme_seed(self.m, self.s.mode),
+                        );
+                    }
+                    let _ = screens::timeline(
+                        &mut self.b,
+                        &self.s,
+                        self.seek.unwrap_or(self.m.now.pos),
+                        self.duration,
+                    );
+                    let _ = self.b.submit(&self.lv);
+                }
+                return;
+            }
+            if msg.starts_with(b"M1") && msg.len() >= 3 && self.stream(msg) {
+                self.m.last_rx = now;
+                return;
+            }
+            if let [b'M', b'1', b'Z', row, data @ ..] = msg {
+                if *row == 254 && data.len() == 10 {
+                    let mut roles = [0u16; 5];
+                    for (v, pair) in roles.iter_mut().zip(data.chunks_exact(2)) {
+                        *v = u16::from_le_bytes([pair[0], pair[1]]);
+                    }
+                    if (roles != self.roles || self.primary != self.m.now.colour)
+                        && roles[4] != 0
+                        && self.m.now.colour != 0
+                    {
+                        self.roles = roles;
+                        self.primary = self.m.now.colour;
+                        self.palette_dirty = true;
+                        if (self.layout.source == 0
+                            && matches!(self.s.kind, Kind::Home | Kind::Style))
+                            || (self.s.kind == Kind::Controller
+                                && self.layout.theme == 3
+                                && self.m.connected
+                                && self.seek.is_none())
+                        {
+                            self.go(self.s.kind);
+                        }
+                    }
+                    return;
+                }
+                if *row == 255 && data.len() == 120 && self.layout.request() == 2 {
+                    // Reuse the thumbnail storage. No image widget is attached in blur mode.
+                    screens::decode_blur(unsafe { &mut *core::ptr::addr_of_mut!(ART) }, data);
+                    self.art_rows = 48;
+                    if self.s.kind == Kind::Controller {
+                        self.refresh_art();
+                    }
+                    return;
+                }
+                if !self.layout.artwork || data.len() != 96 || *row >= 48 {
+                    return;
+                }
+                if *row == 0 {
+                    self.clear_art();
+                }
+                if *row != self.art_rows {
+                    if self.art_rows != 0 && self.art_rows < 48 && *row > self.art_rows {
+                        self.art_rows = 0;
+                        self.request_art();
+                    }
+                    return;
+                }
+                let y = usize::from(*row);
+                for (i, v) in data.chunks_exact(2).enumerate() {
+                    unsafe {
+                        ART[y * 48 + i] = u16::from_le_bytes([v[0], v[1]]);
+                    }
+                }
+                self.art_rows += 1;
+                if self.art_rows == 48 {
+                    // The old image was detached before row zero.
+                    unsafe {
+                        screens::expand(&mut *core::ptr::addr_of_mut!(ART));
+                    }
+                    if self.s.kind == Kind::Controller {
+                        self.refresh_art();
+                    }
+                }
+                return;
+            }
+            if msg == b"M1!" {
+                self.explicit_play = true;
+                return;
+            }
+            if msg == b"M1Y" {
+                self.request_art();
+                return;
+            }
+            let previous = self.m.now;
             let was_connected = self.m.connected;
             let fx = self.m.apply(msg, now);
             if fx == Effect::default() {
                 return;
             }
+            if fx.now && !previous.playing && self.m.now.playing {
+                self.reopen_at = now.wrapping_add(REOPEN_MS);
+            }
+            if fx.now
+                && (previous.title() != self.m.now.title()
+                    || previous.artist() != self.m.now.artist()
+                    || previous.colour != self.m.now.colour)
+            {
+                self.clear_art();
+            }
             self.heard = true;
             // Where the sound plays: the picker follows the phone's answer.
-            if fx.outputs && self.s.kind == Kind::Devices && self.m.output_version != self.out_seen {
-                self.go(Kind::Devices);
+            if fx.outputs && self.s.kind == Kind::Devices {
+                if self.m.output_version != self.out_seen {
+                    self.go(Kind::Devices);
+                } else if self.switch_until.take().is_some() {
+                    let _ = self.b.text(self.s.title, "Play on");
+                    let _ = self.b.submit(&self.lv);
+                }
             }
             if fx.ack {
                 // The play round trip finished: show what the phone did with the tap.
@@ -429,6 +753,12 @@ mod device {
             }
             // Back from a phone restart or a reconnect: what the screen shows may be stale, ask again.
             if !was_connected && self.m.connected {
+                if matches!(
+                    self.s.kind,
+                    Kind::Controller | Kind::Browse | Kind::List | Kind::Devices | Kind::Queue
+                ) {
+                    self.go(self.s.kind);
+                }
                 match self.s.kind {
                     Kind::Browse => {
                         let frame = Model::browse_frame(0);
@@ -441,15 +771,23 @@ mod device {
                         self.send(&frame);
                     }
                     Kind::Queue => self.ask_queue(),
+                    Kind::Devices => self.send(&Model::outputs_frame()),
                     _ => {}
                 }
             }
-            if fx.now && matches!(self.s.kind, Kind::Controller | Kind::Volume) {
-                if self.s.kind == Kind::Controller && self.m.now.colour != self.last_colour {
-                    // The glow's arcs are cut where the colour really steps in 16 bits, so a colour that lands later
-                    // (the phone reads the cover after the track) needs the player drawn again.
-                    self.go(Kind::Controller);
-                } else if self.m.now_version != self.last_now {
+            if fx.now && self.s.kind != Kind::Controller && self.tint != screens::track_seed(self.m)
+            {
+                self.cover = [0; 4];
+                self.tint = screens::track_seed(self.m);
+            }
+            if fx.now && !self.aud.is_open() && self.volume_until.is_none() {
+                self.vol_level = self.m.now.vol;
+            }
+            if fx.now && self.s.kind == Kind::Volume && self.drag_until.is_none() {
+                self.refresh_volume();
+            }
+            if fx.now && self.s.kind == Kind::Controller {
+                if self.m.now_version != self.last_now {
                     self.refresh();
                 }
             }
@@ -484,7 +822,9 @@ mod device {
         /// True for the first `BUTTON` of a press: one swipe must never walk two screens.
         fn back_pressed(&mut self) -> bool {
             let now = self.now();
-            if now.wrapping_sub(self.last_back) < BACK_GAP_MS {
+            if self.drag_until.is_some_and(|end| !after(now, end))
+                || now.wrapping_sub(self.last_back) < BACK_GAP_MS
+            {
                 return false;
             }
             self.last_back = now;
@@ -494,6 +834,18 @@ mod device {
         /// Back: up one node, to the start screen, or out of the app (true).
         fn back(&mut self) -> bool {
             match self.s.kind {
+                Kind::Equalizer => {
+                    self.go(Kind::Volume);
+                    false
+                }
+                Kind::Colors => {
+                    self.go(Kind::Style);
+                    false
+                }
+                Kind::Style => {
+                    self.go(Kind::Home);
+                    false
+                }
                 Kind::Home => true,
                 // The picker's own Back only returns to the player.
                 Kind::Devices => {
@@ -551,7 +903,170 @@ mod device {
             }
         }
 
+        fn pulse(&mut self, ms: u32) {
+            let now = self.now();
+            // Only an accepted pulse starts the cooldown. Rapid changes
+            // should feel like spaced ticks and never build a backlog.
+            let volume = matches!(self.s.kind, Kind::Controller | Kind::Volume) && ms == 9;
+            let gap = if volume {
+                155
+            } else if ms <= 10 {
+                380
+            } else {
+                200
+            };
+            if self.last_tick.is_some_and(|t| now.wrapping_sub(t) < gap) {
+                return;
+            }
+            self.last_tick = Some(now);
+            self.pending_pulse = Some(if volume { 20 } else { 10 });
+        }
+
+        fn stop_touch(&mut self) {
+            self.erase_at = None;
+            self.seek = None;
+            self.drag_until = None;
+            self.pending_pulse = None;
+        }
+
+        fn erase(&mut self) {
+            if self.caret == 0 {
+                self.erase_at = None;
+                return;
+            }
+            self.query.copy_within(
+                self.caret as usize..self.qlen as usize,
+                self.caret as usize - 1,
+            );
+            self.caret -= 1;
+            self.qlen -= 1;
+            self.draw_query();
+        }
+
+        fn draw_query(&mut self) {
+            let text = core::str::from_utf8(&self.query[..self.qlen as usize]).unwrap_or("");
+            let _ = screens::show_query(&mut self.b, &self.s, text, self.caret as usize);
+            let _ = self.b.submit(&self.lv);
+        }
+
+        fn save_settings(&self) {
+            let [a, b] = self.layout.save(self.aud.eq);
+            let [lo, x, y, hi, z] = self.aud.custom;
+            let mut pref = [0; 20];
+            pref[..7].copy_from_slice(&[a, b, x, y, z, lo, hi]);
+            pref[7..9].copy_from_slice(&self.primary.to_le_bytes());
+            for (dst, c) in pref[9..].chunks_exact_mut(2).zip(self.roles) {
+                dst.copy_from_slice(&c.to_le_bytes());
+            }
+            pref[19] = self.layout.source;
+            self.api.save(&pref);
+        }
+
+        fn change_band(&mut self, i: usize, value: i16) {
+            let mut gains = self.aud.settings();
+            let step = value.clamp(0, 18) as u8;
+            if gains[i] == step {
+                return;
+            }
+            gains[i] = step;
+            self.aud.custom = gains;
+            let already_custom = self.aud.eq == 4;
+            self.aud.set_eq(4);
+            if already_custom && self.s.mode as usize == i {
+                let _ = screens::update_band(&mut self.b, &self.s, i, step);
+                let _ = self.b.submit(&self.lv);
+            } else {
+                self.update_eq();
+            }
+            self.eq_save = Some(self.now().wrapping_add(650));
+        }
+
+        fn update_eq(&mut self) {
+            let _ = screens::update_eq(&mut self.b, &self.s, self.aud.eq, self.aud.settings());
+            let _ = self.b.submit(&self.lv);
+        }
+
         fn tap(&mut self, handle: u16, code: i16, value: i16) {
+            const PRESS: i16 = 1;
+            const RELEASE: i16 = 8;
+            if self.s.kind == Kind::Search
+                && screens::key_at(&self.s, handle) == Some(screens::KEY_DEL)
+            {
+                if code == PRESS {
+                    let changed = self.caret > 0;
+                    self.erase_at = Some(self.now().wrapping_add(440));
+                    self.erase();
+                    if changed {
+                        self.pulse(14);
+                    }
+                } else if code == RELEASE {
+                    self.erase_at = None;
+                }
+                return;
+            }
+            let timeline = self.s.kind == Kind::Controller && handle == self.s.progress.0;
+            if self.s.kind == Kind::Equalizer {
+                if code == PRESS {
+                    if let Some(i) = (0..5)
+                        .find(|&i| self.s.rows[5 + i].0 == handle || self.s.values[i].0 == handle)
+                    {
+                        if self.s.mode != i as u8 {
+                            self.s.mode = i as u8;
+                            self.update_eq();
+                            self.pulse(9);
+                        }
+                        return;
+                    }
+                }
+                if let Some(i) = screens::row_at(&self.s, handle) {
+                    if code == PRESS || code == screens::VALUE_CHANGED {
+                        self.drag_until = Some(self.now().wrapping_add(3000));
+                        if self.s.mode != i as u8 {
+                            self.s.mode = i as u8;
+                            self.update_eq();
+                        }
+                        if code == screens::VALUE_CHANGED {
+                            self.change_band(i, value);
+                        }
+                    } else if code == RELEASE {
+                        self.drag_until = Some(self.now().wrapping_add(240));
+                        self.pulse(9);
+                    }
+                    return;
+                }
+            }
+            if timeline || (self.s.kind == Kind::Volume && handle == self.s.volume.0) {
+                // The loader can report swipe-back just after a slider's release.
+                if code == PRESS || code == screens::VALUE_CHANGED {
+                    self.drag_until = Some(self.now().wrapping_add(3000));
+                } else if code == RELEASE {
+                    self.drag_until = Some(self.now().wrapping_add(240));
+                }
+            }
+            if timeline {
+                match code {
+                    PRESS => self.seek = Some(self.m.now.pos),
+                    screens::VALUE_CHANGED => {
+                        let pos = value.clamp(0, 100) as u8;
+                        self.seek = Some(pos);
+                        self.volume_until = None;
+                        let _ = screens::timeline(&mut self.b, &self.s, pos, self.duration);
+                        let _ = self.b.text(self.s.artist, self.m.now.artist());
+                        let _ = self.b.submit(&self.lv);
+                    }
+                    RELEASE => {
+                        if let Some(pos) = self.seek.take() {
+                            if pos != self.m.now.pos {
+                                self.pulse(16);
+                                self.m.now.pos = pos;
+                                self.send(&[b'M', b'1', b'k', pos]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if code == screens::VALUE_CHANGED {
                 // The volume screen's slider: each step is one percent of the phone's own volume, over the app
                 // channel (the loader's media keys need a stock phone media link this fork does not have).
@@ -563,8 +1078,22 @@ mod device {
             if code != screens::CLICKED {
                 return;
             }
+            if self.s.kind == Kind::Controller
+                && [self.s.prev, self.s.play, self.s.next]
+                    .iter()
+                    .any(|h| h.0 == handle)
+            {
+                self.pulse(14);
+            }
             if self.s.kind == Kind::Controller && handle == self.s.out_btn.0 {
                 self.enter_outputs();
+                return;
+            }
+            if handle == self.s.back_btn.0
+                && self.s.back_btn != ROOT
+                && matches!(self.s.kind, Kind::Controller | Kind::Browse | Kind::List)
+            {
+                self.back();
                 return;
             }
             if self.s.kind == Kind::Devices {
@@ -573,7 +1102,11 @@ mod device {
                     self.go(Kind::Controller);
                 } else if let Some(i) = screens::row_at(&self.s, handle) {
                     let id = self.s.row_ids[i];
-                    if id != NONE {
+                    if id != NONE && id != self.m.output_sel && self.switch_until.is_none() {
+                        self.switch_until = Some(self.now().wrapping_add(6000));
+                        let _ = self.b.text(self.s.title, "Linking");
+                        let _ = self.b.submit(&self.lv);
+                        self.pulse(15);
                         let frame = Model::select_output_frame(id);
                         self.send(&frame);
                     }
@@ -582,7 +1115,52 @@ mod device {
             }
             match self.s.kind {
                 // The picker is handled before this match: its rows and its Back button.
+                Kind::Equalizer => {
+                    if handle == self.s.back_btn.0 {
+                        self.go(Kind::Volume);
+                    } else if handle == self.s.next.0 {
+                        self.aud.set_eq((self.aud.eq + 1) % 8);
+                        self.save_settings();
+                        self.update_eq();
+                        self.pulse(12);
+                    }
+                }
                 Kind::Devices => {}
+                Kind::Colors => {
+                    if let Some(i) = screens::row_at(&self.s, handle) {
+                        self.layout.source = screens::valid_source(i as u8);
+                        self.save_settings();
+                        self.pulse(12);
+                        self.go(Kind::Style);
+                    } else if handle == self.s.back_btn.0 {
+                        self.go(Kind::Style);
+                    }
+                }
+                Kind::Style => {
+                    if let Some(i) = screens::row_at(&self.s, handle) {
+                        let old = self.layout.request();
+                        match i {
+                            4 => {
+                                self.go(Kind::Colors);
+                                self.pulse(12);
+                                return;
+                            }
+                            3 => self.layout.app_colors = !self.layout.app_colors,
+                            2 => self.layout.artwork = !self.layout.artwork,
+                            _ if self.layout.theme == screens::THEMES[i] => return,
+                            _ => self.layout.theme = screens::THEMES[i],
+                        }
+                        if old != self.layout.request() {
+                            self.clear_art();
+                            self.request_art();
+                        }
+                        self.save_settings();
+                        self.go(Kind::Style);
+                        self.pulse(12);
+                    } else if handle == self.s.back_btn.0 {
+                        self.go(Kind::Home);
+                    }
+                }
                 Kind::Home => {
                     if handle == self.s.back_btn.0 {
                         // The start screen's arrow leaves the app.
@@ -590,14 +1168,17 @@ mod device {
                         return;
                     }
                     match screens::row_at(&self.s, handle) {
-                        Some(0) => self.enter_search(),
-                        Some(1) => self.enter_browse(),
-                        Some(2) => self.enter_controller(false),
+                        Some(0) => self.enter_controller(false),
+                        Some(1) => self.enter_search(),
+                        Some(2) => self.enter_browse(),
+                        Some(3) => self.go(Kind::Style),
                         _ => {}
                     }
                 }
                 Kind::Browse => {
-                    let Some(i) = screens::row_at(&self.s, handle) else { return };
+                    let Some(i) = screens::row_at(&self.s, handle) else {
+                        return;
+                    };
                     if i >= self.m.root_count as usize {
                         return;
                     }
@@ -612,7 +1193,9 @@ mod device {
                     self.open_list(cat.id, title, true);
                 }
                 Kind::List => {
-                    let Some(i) = screens::row_at(&self.s, handle) else { return };
+                    let Some(i) = screens::row_at(&self.s, handle) else {
+                        return;
+                    };
                     if i >= self.m.item_count as usize {
                         return;
                     }
@@ -637,14 +1220,17 @@ mod device {
                     if handle == self.s.prev.0 {
                         self.send(&Model::transport_frame(CMD_PREV));
                     } else if handle == self.s.play.0 {
-                        self.send(&Model::transport_frame(CMD_TOGGLE));
+                        if self.explicit_play {
+                            self.send(&[b'M', b'1', b'=', u8::from(!self.m.now.playing)]);
+                        } else {
+                            self.send(&Model::transport_frame(CMD_TOGGLE));
+                        }
                     } else if handle == self.s.next.0 {
                         self.send(&Model::transport_frame(CMD_NEXT));
                     } else if handle == self.s.vol.0 {
-                        // The volume is its own screen: a capsule that follows and sets the phone's volume. Its slider
-                        // starts where the phone really is (`S`'s volume byte).
-                        self.vol_level =
-                            (i32::from(self.m.now.vol) * screens::VOL_STEPS / 100).min(screens::VOL_STEPS) as u8;
+                        if self.aud.is_open() {
+                            self.vol_level = self.aud.volume();
+                        }
                         self.go(Kind::Volume);
                     } else if handle == self.s.queue_btn.0 {
                         self.enter_queue();
@@ -656,7 +1242,13 @@ mod device {
                         self.go(Kind::Controller);
                         return;
                     }
-                    let Some(i) = screens::queue_at(&self.s, handle) else { return };
+                    if self.s.next != ROOT && handle == self.s.next.0 {
+                        self.enter_browse();
+                        return;
+                    }
+                    let Some(i) = screens::queue_at(&self.s, handle) else {
+                        return;
+                    };
                     self.m.queue_current = i as u8;
                     self.send(&Model::queue_play_frame(i as u8));
                     let s = self.s;
@@ -664,7 +1256,15 @@ mod device {
                     let _ = self.b.submit(&self.lv);
                 }
                 Kind::Volume => {
-                    // The slider is read above; the corner arrow is the only button.
+                    if handle == self.s.rows[0].0 {
+                        self.go(Kind::Equalizer);
+                        self.pulse(12);
+                        return;
+                    }
+                    if handle == self.s.prev.0 || handle == self.s.next.0 {
+                        self.volume_step(handle == self.s.next.0, true);
+                        return;
+                    }
                     if handle == self.s.back_btn.0 {
                         self.go(Kind::Controller);
                     }
@@ -674,29 +1274,23 @@ mod device {
                         self.go(Kind::Home);
                         return;
                     }
-                    let Some(code) = screens::key_at(&self.s, handle) else { return };
+                    let Some(code) = screens::key_at(&self.s, handle) else {
+                        return;
+                    };
+                    let old_len = self.qlen;
                     match code {
                         screens::KEY_GO => {
                             self.submit_search();
                             return;
                         }
-                        screens::KEY_DEL => {
-                            if self.qlen > 0 {
-                                self.qlen -= 1;
-                            }
-                        }
                         screens::KEY_SPACE => self.push_query(b' '),
                         letter if letter < 26 => self.push_query(b'a' + letter),
                         _ => return,
                     }
-                    // The box is redrawn in place: no page rebuild per key, so the keyboard never flickers.
-                    let mut text = [0u8; SEARCH_MAX];
-                    let n = self.qlen as usize;
-                    text[..n].copy_from_slice(&self.query[..n]);
-                    let shown = core::str::from_utf8(&text[..n]).unwrap_or("");
-                    let s = self.s;
-                    let _ = screens::show_query(&mut self.b, &s, shown);
-                    let _ = self.b.submit(&self.lv);
+                    self.draw_query();
+                    if self.qlen != old_len {
+                        self.pulse(14);
+                    }
                 }
             }
         }
@@ -708,8 +1302,11 @@ mod device {
         /// stock phone media link, which this phone does not have (`-19`, "No phone media").
         fn apply_volume(&mut self, level: i32) {
             let target = level.clamp(0, screens::VOL_STEPS) as u8;
+            if target == self.vol_level {
+                return;
+            }
             self.vol_level = target;
-            let percent = (i32::from(target) * 100 / screens::VOL_STEPS) as u8;
+            let percent = target;
             let frame = if self.aud.is_open() {
                 // The watch is the speaker: the stream's own level, applied where the samples are made.
                 self.aud.set_volume(percent);
@@ -718,6 +1315,16 @@ mod device {
                 Model::volume_frame(percent)
             };
             self.send(&frame);
+            self.refresh_volume();
+        }
+
+        fn refresh_volume(&mut self) {
+            if self.s.kind == Kind::Controller {
+                self.volume_until = Some(self.now().wrapping_add(1200));
+                let _ = screens::level_text(&mut self.b, self.s.artist, self.vol_level);
+                let _ = self.b.submit(&self.lv);
+                return;
+            }
             if self.s.kind != Kind::Volume {
                 return;
             }
@@ -726,27 +1333,66 @@ mod device {
             let _ = self.b.submit(&self.lv);
         }
 
-        /// The crown steps the volume on the player and on the volume screen, one step per detent.
+        // Discard repeated detents within a short window. Never queue delayed changes.
         fn crown(&mut self, delta: i16) {
-            if delta == 0 || !matches!(self.s.kind, Kind::Controller | Kind::Volume) {
+            if delta == 0 {
                 return;
             }
-            if self.aud.is_open() {
-                // The watch is the output: the crown sets the stream's own level, in steps of five percent.
-                let step = if delta > 0 { 5 } else { -5 };
-                let level = (i32::from(self.aud.volume()) + step).clamp(0, 100) as u8;
-                self.aud.set_volume(level);
-                self.vol_level = (i32::from(level) * screens::VOL_STEPS / 100).min(screens::VOL_STEPS) as u8;
-                let frame = Model::watch_volume_frame(level);
-                self.send(&frame);
-                if self.s.kind == Kind::Volume {
-                    let s = self.s;
-                    let _ = screens::show_volume(&mut self.b, &s, self.vol_level, screens::VOL_MSG);
-                    let _ = self.b.submit(&self.lv);
+            let now = self.now();
+            if self.s.kind == Kind::Equalizer {
+                if self.last_turn.is_some_and(|t| now.wrapping_sub(t) < 145) {
+                    return;
+                }
+                self.last_turn = Some(now);
+                let i = self.s.mode as usize;
+                self.change_band(i, self.aud.settings()[i] as i16 + delta.signum());
+                return;
+            }
+            let search = self.s.kind == Kind::Search;
+            if self
+                .last_turn
+                .is_some_and(|t| now.wrapping_sub(t) < if search { 55 } else { 120 })
+            {
+                return;
+            }
+            if search {
+                if self.erase_at.is_some() {
+                    return;
+                }
+                let pos = (self.caret as i16 + delta.signum()).clamp(0, self.qlen as i16) as u8;
+                if pos != self.caret {
+                    self.last_turn = Some(now);
+                    self.caret = pos;
+                    self.pulse(9);
+                    self.draw_query();
                 }
                 return;
             }
-            self.apply_volume(i32::from(self.vol_level) + if delta > 0 { 1 } else { -1 });
+            if !matches!(self.s.kind, Kind::Controller | Kind::Volume)
+                || self.s.kind == Kind::Controller && self.s.play == ROOT
+                || self.seek.is_some()
+                || self.drag_until.is_some()
+            {
+                return;
+            }
+            self.last_turn = Some(now);
+            if self.aud.is_open() {
+                self.vol_level = self.aud.volume();
+            }
+            self.volume_step(delta > 0, false);
+        }
+
+        fn volume_step(&mut self, up: bool, button: bool) {
+            let before = self.vol_level;
+            self.apply_volume(i32::from(before) + if up { 5 } else { -5 });
+            if before == self.vol_level {
+                return;
+            }
+            if button {
+                self.pulse(14);
+            } else {
+                self.pulse(9);
+            }
         }
 
         // ---- the widget card ----
@@ -754,6 +1400,10 @@ mod device {
         /// The card left of the watch face shows the track the phone plays (its tap starts the app). The stub draws it
         /// from a record the app writes to NAND, so it is written only when the text changed, never per frame.
         fn widget(&mut self) {
+            // The face preloads pages even when hidden. A waiting page has no track to persist.
+            if self.on_page && !self.m.connected {
+                return;
+            }
             let mut buf = [0u8; WIDGET_VALUE];
             let text = if !self.m.connected {
                 "Waiting for phone"
@@ -766,7 +1416,9 @@ mod device {
             if n == self.widget_len as usize && self.widget_value[..n] == buf[..n] {
                 return;
             }
-            let _ = self.api.widget("Metrolist", core::str::from_utf8(&buf[..n]).unwrap_or(""));
+            let _ = self
+                .api
+                .widget("Metrolist", core::str::from_utf8(&buf[..n]).unwrap_or(""));
             self.widget_value = [0; WIDGET_VALUE];
             self.widget_value[..n].copy_from_slice(&buf[..n]);
             self.widget_len = n as u8;
@@ -776,12 +1428,38 @@ mod device {
 
         fn tick(&mut self) {
             let now = self.now();
-            // The sound first: it is the only thing here with a deadline. Everything below can wait a tick; a loader
-            // that is handed no samples plays nothing.
+            if self.eq_save.is_some_and(|end| after(now, end)) {
+                self.eq_save = None;
+                self.save_settings();
+            }
+            if self.switch_until.is_some_and(|end| after(now, end)) {
+                self.switch_until = None;
+                let _ = self.b.text(self.s.title, "Play on");
+                let _ = self.b.submit(&self.lv);
+                self.send(&Model::outputs_frame());
+            }
             self.aud.pump(self.api);
+            if self.erase_at.is_some_and(|end| after(now, end)) {
+                self.erase_at = Some(now.wrapping_add(110));
+                self.erase();
+            }
+            if self.drag_until.is_some_and(|end| after(now, end)) {
+                self.drag_until = None;
+                if self.seek.take().is_some() {
+                    self.refresh();
+                }
+            }
+            if self.volume_until.is_some_and(|end| after(now, end)) {
+                self.volume_until = None;
+                self.refresh();
+            }
             // A paused song has nothing to send: opening the speaker for it would only keep the panel lit and the
             // link busy with frames that carry no sound.
+            if self.aud.is_open() && after(now, self.speaker_deadline) {
+                self.aud.stop(self.api);
+            }
             if !self.aud.is_open()
+                && self.m.alive(now)
                 && self.m.playing_on_watch()
                 && self.m.now.playing
                 && after(now, self.reopen_at)
@@ -792,7 +1470,15 @@ mod device {
                 self.resume_stream();
             }
             if self.m.connected && !self.m.alive(now) {
+                self.aud.stop(self.api);
+                self.explicit_play = false;
                 self.m.mark_disconnected();
+                if matches!(
+                    self.s.kind,
+                    Kind::Controller | Kind::Browse | Kind::List | Kind::Devices | Kind::Queue
+                ) {
+                    self.go(self.s.kind);
+                }
                 self.heard = false;
             }
             if !self.heard && self.needs_phone() && after(now, self.next_hello) {
@@ -818,8 +1504,6 @@ mod device {
                     let _ = self.b.submit(&self.lv);
                 }
             }
-            // Nothing cosmetic while the speaker is open: a marquee step is another screen batch, and the loader wants
-            // its next block more than the title wants its next pixel.
             if !self.aud.is_open() {
                 self.roll_tick();
             }
@@ -828,29 +1512,44 @@ mod device {
         /// Back on a stream: the pause closed the loader's speaker, so the phone has to open it again.
         fn resume_stream(&mut self) {
             if self.m.playing_on_watch() && self.m.now.playing && !self.aud.is_open() {
-                self.hello_now();
-                let frame = Model::outputs_frame();
-                self.send(&frame);
+                self.send(b"M1r");
             }
         }
 
         /// The app is leaving: never leave the phone sending blocks to a speaker that is gone.
         fn leaving(&mut self) {
-            if self.aud.is_open() {
-                let frame = Model::stream_leave_frame();
-                self.send(&frame);
-                self.aud.stop(self.api);
+            self.stop_touch();
+            self.send(&Model::stream_leave_frame());
+            self.aud.stop(self.api);
+            self.switch_until = None;
+            self.pending_pulse = None;
+            if self.eq_save.take().is_some() || self.palette_dirty {
+                self.save_settings();
+                self.palette_dirty = false;
             }
         }
 
         fn wait(&self) -> u32 {
             let now = self.now();
             let mut w = IDLE_MS;
+            for end in [self.erase_at, self.drag_until, self.eq_save]
+                .into_iter()
+                .flatten()
+            {
+                w = w.min((end.wrapping_sub(now) as i32).max(0) as u32);
+            }
+            if self.volume_until.is_some() {
+                w = w.min(100);
+            }
             if self.aud.is_open() {
                 // The loader drains a 30 ms block every 30 ms and the ring has to hand it the next one: a block that
                 // is handed over late is a gap in the sound. With nothing waiting, the next block is a message and
                 // wakes the loop by itself.
-                w = w.min(if self.aud.waiting() { audio::PUMP_MS } else { IDLE_MS });
+                w = w.min(if self.aud.waiting() {
+                    audio::PUMP_MS
+                } else {
+                    (self.speaker_deadline.wrapping_sub(now) as i32).max(0) as u32
+                });
             }
             if !self.heard && self.needs_phone() {
                 w = w.min((self.next_hello.wrapping_sub(now) as i32).max(0) as u32);
@@ -861,7 +1560,7 @@ mod device {
             if self.play_pending.is_some() {
                 w = w.min(1000);
             }
-            if self.rolling() {
+            if self.rolling() && !self.aud.is_open() {
                 w = w.min((self.roll_at.wrapping_sub(now) as i32).max(0) as u32);
             }
             w
@@ -879,19 +1578,28 @@ mod device {
         }
     }
 
+    // Reuse the unused tail of the thumbnail during expansion. BLIT copies synchronously.
     fn main(api: &'static Api) -> i32 {
         let Some(lv) = api.lv() else { return -95 };
-        let Some(mut b) = Batch::new() else { return -1 };
-        if screens::fonts(&mut b).and_then(|_| b.submit(&lv)).is_err() {
-            return 1;
-        }
-        // First in the first screen batch: the system font and white text for every label.
-        if screens::theme(&mut b).is_err() {
-            return 2;
-        }
+        let Some(b) = Batch::new() else { return -1 };
         // Back walks the browse chain and leaves from the start screen: the app owns it.
         api.own_back(true);
         let m = unsafe { &mut *core::ptr::addr_of_mut!(MODEL) };
+        let mut pref = [0; 20];
+        let n = api.load(&mut pref);
+        let (mut layout, eq) = screens::Layout::load([pref[0], pref[1]]);
+        if n == 20 && pref[0] == b'G' {
+            layout.source = screens::valid_source(pref[19]);
+        }
+        let mut roles = [0; 5];
+        let mut primary = 0;
+        if matches!(n, 19 | 20) && pref[0] == b'G' {
+            primary = u16::from_le_bytes([pref[7], pref[8]]);
+            for (c, src) in roles.iter_mut().zip(pref[9..].chunks_exact(2)) {
+                *c = u16::from_le_bytes([src[0], src[1]]);
+            }
+            screens::set_colors(primary, roles);
+        }
         let mut app = App {
             api,
             lv,
@@ -904,7 +1612,6 @@ mod device {
             list_deadline: 0,
             play_pending: None,
             root_seen: 0,
-            last_colour: 0,
             title_seen: [0; TITLE_MAX],
             title_len: 0,
             roll_x: 0,
@@ -916,15 +1623,56 @@ mod device {
             on_page: api.on_page(),
             queue_seen: 0,
             out_seen: 0,
+            switch_until: None,
             aud: audio::Stream::new(),
             query: [0; SEARCH_MAX],
             qlen: 0,
+            caret: 0,
+            last_turn: None,
+            primary,
+            roles,
+            palette_dirty: false,
+            speaker_deadline: 0,
+            explicit_play: false,
+            palette_seed: api.now().wrapping_mul(25173) as u16,
+            eq_save: None,
             vol_level: VOL_START,
+            volume_until: None,
+            seek: None,
+            drag_until: None,
+            erase_at: None,
+            pending_pulse: None,
+            last_tick: None,
+            duration: 0,
+            tint: 0,
+            layout,
+            art_rows: 0,
+            cover: [0; 4],
             widget_value: [0; WIDGET_VALUE],
             widget_len: 0,
             quit: false,
             reopen_at: 0,
         };
+        if matches!(n, 5 | 7 | 19 | 20) && pref[0] == b'G' && pref[2..7].iter().all(|&g| g <= 18) {
+            app.aud.custom = [
+                if n >= 7 { pref[5] } else { 9 },
+                pref[2],
+                pref[3],
+                if n >= 7 { pref[6] } else { 9 },
+                pref[4],
+            ];
+        }
+        app.aud.set_eq(eq);
+        if screens::fonts(&mut app.b)
+            .and_then(|_| app.b.submit(&app.lv))
+            .is_err()
+        {
+            return 1;
+        }
+        if screens::theme(&mut app.b).is_err() {
+            return 2;
+        }
+        app.send(b"M1!");
         if app.on_page {
             // The watch's page next to the face: the player alone, no way out (the watch keeps the keys).
             app.enter_controller(false);
@@ -933,11 +1681,27 @@ mod device {
         }
 
         let mut buf = [0u8; MSG_MAX];
-        let mut got = [0u8; MSG_MAX];
+        let mut volume_tick = None;
         loop {
             app.tick();
             let wait = app.wait();
-            match api.event(wait) {
+            // Incoming audio packets can wake event() immediately. Let a
+            // volume tick finish across those wakes without blocking audio.
+            if let Some(ms) = app.pending_pulse.take() {
+                if api.vibrate(if ms == 20 { 510 } else { 340 }, 31) == 0 {
+                    volume_tick = Some(app.now().wrapping_add(ms));
+                }
+            }
+            let event = api.event(volume_tick.map_or(wait, |end| {
+                wait.min((end.wrapping_sub(app.now()) as i32).max(0) as u32)
+            }));
+            if volume_tick.is_some_and(|end| {
+                after(app.now(), end) || event.as_ref().is_some_and(|e| e.kind != MESSAGE)
+            }) {
+                api.vibrate(0, 31);
+                volume_tick = None;
+            }
+            match event {
                 Some(e) if e.kind == BUTTON => {
                     // Back always walks the app's own screens; only a menu app may leave (a page never exits itself).
                     if app.back_pressed() && app.back() && !app.on_page {
@@ -948,25 +1712,25 @@ mod device {
                 Some(e) if e.kind == CROWN => app.crown(e.delta),
                 Some(e) if e.kind == MESSAGE => {
                     while let Some(msg) = api.recv(&mut buf) {
-                        let n = msg.len();
-                        got[..n].copy_from_slice(msg);
-                        app.phone(&got[..n]);
+                        app.phone(msg);
                     }
                 }
                 Some(e) if e.kind == PAUSE => {
                     // Going home from a page (even from the queue) only pauses it: exiting from a page crashed the
                     // watch, so a page app waits for its RESUME instead of returning.
+                    app.leaving();
                     if !paused(api, app.on_page) {
                         return 0;
                     }
+                    app.send(b"M1!");
                     app.hello_now();
-                    app.resume_stream();
                     app.refresh();
                 }
                 Some(e) if e.kind == LV => {
                     app.quit = false;
                     app.tap(e.x as u16, e.y, e.delta);
                     if app.quit && !app.on_page {
+                        app.leaving();
                         return 0;
                     }
                 }

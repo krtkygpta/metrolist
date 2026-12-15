@@ -5,20 +5,19 @@
 
 package com.metrolist.android.watch
 
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
  * The phone's side of the watch's speaker: what the source audio is turned into before it goes over the app channel.
  *
- * The watch's loader plays 16-bit mono PCM at 8, 16, 24, 32 or 48 kHz and IMA ADPCM arrives as `M1a` blocks
- * (`docs/abi-1.4.md`, "Audio"). The stream goes over the link at 8 kHz - 6.1 KiB/s of ADPCM - because a real BLE link
- * carries about 0.68-0.78x of a 16 kHz ADPCM stream (`docs/speaker-tuning.md`), and the watch's own speaker is only
- * flat to 4 kHz. It also doubles the time a block fills the loader's 6 KiB queue with: 30 ms for one block, twelve
- * blocks of the queue, and the watch app's own ring in front of it.
+ * The watch app decodes `M1a` IMA ADPCM blocks to 16-bit mono PCM and writes them through the loader's audio API.
+ * The link rate is 8 kHz: 4,000 bytes/s of ADPCM codes, plus block headers, M1 framing and transport overhead.
+ * Each block contains 238 samples, or 29.75 ms at that rate.
  *
- * The shaping is the one `docs/speaker-tuning.md` measured on a real watch: a cut under ~160 Hz, a dip at 900 Hz, a
- * shelf off the top and a ceiling, so the stream does not drive the little driver into distortion.
+ * Leave the speaker's low-mid boost to the watch. Filter bass before encoding to reduce
+ * excursion and avoid driving the ADPCM limiter on bass-heavy tracks.
  *
  * Nothing here touches Android: the encoder, the resampler and the tuning are plain Kotlin, covered by host tests.
  */
@@ -37,11 +36,95 @@ internal object WatchAudioCodec {
 
     private val STEPS =
         intArrayOf(
-            7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97,
-            107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
-            876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
-            4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350,
-            22385, 24623, 27086, 29794, 32767,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            16,
+            17,
+            19,
+            21,
+            23,
+            25,
+            28,
+            31,
+            34,
+            37,
+            41,
+            45,
+            50,
+            55,
+            60,
+            66,
+            73,
+            80,
+            88,
+            97,
+            107,
+            118,
+            130,
+            143,
+            157,
+            173,
+            190,
+            209,
+            230,
+            253,
+            279,
+            307,
+            337,
+            371,
+            408,
+            449,
+            494,
+            544,
+            598,
+            658,
+            724,
+            796,
+            876,
+            963,
+            1060,
+            1166,
+            1282,
+            1411,
+            1552,
+            1707,
+            1878,
+            2066,
+            2272,
+            2499,
+            2749,
+            3024,
+            3327,
+            3660,
+            4026,
+            4428,
+            4871,
+            5358,
+            5894,
+            6484,
+            7132,
+            7845,
+            8630,
+            9493,
+            10442,
+            11487,
+            12635,
+            13899,
+            15289,
+            16818,
+            18500,
+            20350,
+            22385,
+            24623,
+            27086,
+            29794,
+            32767,
         )
     private val INDEX = intArrayOf(-1, -1, -1, -1, 2, 4, 6, 8)
 
@@ -61,12 +144,14 @@ internal object WatchAudioCodec {
                 diff = -diff
             }
             var s = step
-            for (bit in intArrayOf(4, 2, 1)) {
+            var bit = 4
+            while (bit > 0) {
                 if (diff >= s) {
                     code = code or bit
                     diff -= s
                 }
                 s = s shr 1
+                bit = bit shr 1
             }
             decode(code)
             return code
@@ -92,7 +177,7 @@ internal object WatchAudioCodec {
 
     /**
      * One block: predictor i16 LE, the index, then the codes, low nibble first. The block carries its own start state,
-     * so a lost frame costs its own 22 ms and not the stream.
+     * so each block decodes independently of earlier blocks (29.75 ms at 8 kHz).
      */
     fun block(
         encoder: Encoder,
@@ -149,16 +234,17 @@ internal class Biquad(
             val w0 = 2.0 * Math.PI * hz / rate
             val cosw = cos(w0)
             val sinw = sin(w0)
-            return doubleArrayOf(0.54119610, 1.30656296).map { q ->
-                val alpha = sinw / (2.0 * q)
-                val b0 = (1.0 - cosw) / 2.0
-                val b1 = 1.0 - cosw
-                val b2 = b0
-                val a0 = 1.0 + alpha
-                val a1 = -2.0 * cosw
-                val a2 = 1.0 - alpha
-                Biquad(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
-            }.toTypedArray()
+            return doubleArrayOf(0.54119610, 1.30656296)
+                .map { q ->
+                    val alpha = sinw / (2.0 * q)
+                    val b0 = (1.0 - cosw) / 2.0
+                    val b1 = 1.0 - cosw
+                    val b2 = b0
+                    val a0 = 1.0 + alpha
+                    val a1 = -2.0 * cosw
+                    val a2 = 1.0 - alpha
+                    Biquad(b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+                }.toTypedArray()
         }
 
         /** A peaking section: `gainDb` at `hz`, `q` wide. */
@@ -176,7 +262,7 @@ internal class Biquad(
             return Biquad((1.0 + alpha * a) / a0, (-2.0 * cosw) / a0, (1.0 - alpha * a) / a0, (-2.0 * cosw) / a0, (1.0 - alpha / a) / a0)
         }
 
-        /** The 160 Hz cut the tuning uses: an RBJ high-pass, second order. */
+        /** The bass cut the tuning uses: an RBJ high-pass, second order. */
         fun highPass(
             rate: Int,
             hz: Double,
@@ -229,11 +315,11 @@ internal class WatchDownmixer(
     private val sourceRate: Int,
 ) {
     private val inputLowPass = Biquad.lowPass(sourceRate, 3_400.0)
-    private val cut = Biquad.highPass(sourceRate, 160.0)
-    private val body = Biquad.peak(sourceRate, 420.0, 6.0, 0.9)
+    private val cut = Biquad.highPass(sourceRate, 225.0)
     private val dip = Biquad.peak(sourceRate, 900.0, -5.0, 0.8)
     private val top = Biquad.highShelf(sourceRate, 2_800.0, -4.0)
     private val step = sourceRate.toDouble() / WatchAudioCodec.LINK_RATE
+
     /** Where the next output falls between `previous` and the sample being read, in source samples. */
     private var phase = 0.0
     private var previous = 0.0
@@ -261,11 +347,15 @@ internal class WatchDownmixer(
             var s = mono
             for (b in inputLowPass) s = b.run(s)
             s = cut.run(s)
-            s = body.run(s)
             s = dip.run(s)
             s = top.run(s)
-            // What the driver cannot move: the ceiling the tuning measured before the amplifier's protection cuts in.
-            s = s * 0.5
+            // Lift quiet material by 3 dB. A soft knee keeps the old half-scale peak ceiling.
+            s *= 0.70710678
+            val excess = abs(s) - 12_288.0
+            if (excess > 0) {
+                val limited = 12_288.0 + 4_096.0 * excess / (4_096.0 + excess)
+                s = if (s < 0) -limited else limited
+            }
             if (!primed) {
                 previous = s
                 primed = true

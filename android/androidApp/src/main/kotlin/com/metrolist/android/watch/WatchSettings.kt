@@ -32,6 +32,17 @@ internal object WatchSettings {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
     }
 
+    // A preference belongs to a paired watch. Android owns local and cast routes.
+    fun prefersWatch(context: Context): Boolean = address(context)?.let { prefs(context).getBoolean("speaker:$it", false) } ?: false
+
+    fun rememberWatch(
+        context: Context,
+        selected: Boolean,
+    ) {
+        val address = address(context) ?: return
+        prefs(context).edit().putBoolean("speaker:$address", selected).apply()
+    }
+
     fun address(context: Context): String? = prefs(context).getString(KEY_ADDRESS, null)?.takeIf { it.isNotBlank() }
 
     fun setAddress(
@@ -65,6 +76,12 @@ internal enum class WatchLinkPhase {
 
 internal data class WatchLinkStatus(
     /** Settings → Watch's switch. Kept apart from the phase, which drops to STANDBY while the link is parked. */
+    val routes: List<WatchOutput> = emptyList(),
+    val selectedRoute: Int? = null,
+    val canStream: Boolean = false,
+    val pendingRoute: Int? = null,
+    val buffering: Boolean = false,
+    val routeFailed: Boolean = false,
     val enabled: Boolean = false,
     val phase: WatchLinkPhase = WatchLinkPhase.OFF,
     val deviceName: String? = null,
@@ -82,6 +99,9 @@ internal data class WatchLinkStatus(
 
 /** The link state the Settings screen and the service share. */
 internal object WatchLinkState {
+    // No replay across reconnections. A null selection requests a fresh list only.
+    val routeRequests = kotlinx.coroutines.flow.MutableSharedFlow<WatchOutput?>(extraBufferCapacity = 1)
+
     private val _status = MutableStateFlow(WatchLinkStatus())
 
     val status: StateFlow<WatchLinkStatus> = _status.asStateFlow()

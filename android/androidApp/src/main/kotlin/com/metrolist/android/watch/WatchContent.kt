@@ -8,22 +8,28 @@ package com.metrolist.android.watch
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.util.Log
+import androidx.compose.ui.graphics.toArgb
 import coil3.ImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.toBitmap
+import com.metrolist.android.ui.theme.PlayerColorExtractor
 import com.metrolist.android.watch.WatchNodeBook.Entry
 import com.metrolist.android.watch.WatchNodeBook.Kind
 import com.metrolist.android.watch.WatchNodeBook.Node
 import com.metrolist.shared.api.YouTubeRepository
 import com.metrolist.shared.db.MusicDatabase
-import android.util.Log
 import com.metrolist.shared.db.entities.toSongItem
 import com.metrolist.shared.model.AlbumItem
 import com.metrolist.shared.model.HomeSection
 import com.metrolist.shared.model.PlaylistItem
 import com.metrolist.shared.model.SongItem
+import com.metrolist.shared.settings.Settings
+import com.metrolist.shared.ui.theme.selectArtworkSeedColor
+import com.metrolist.shared.ui.theme.themeColorScheme
+import com.metrolist.shared.utils.artworkColors
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -85,7 +91,9 @@ internal class WatchContent(
                     apiQuick,
                     runCatching { dao.quickPicks().first().map { it.toSongItem() } }.getOrDefault(emptyList()),
                     runCatching {
-                        dao.mostPlayedSongs(fromTimeStamp = 0L, limit = WatchProtocol.MAX_ITEMS).first()
+                        dao
+                            .mostPlayedSongs(fromTimeStamp = 0L, limit = WatchProtocol.MAX_ITEMS)
+                            .first()
                             .map { it.toSongItem() }
                     }.getOrDefault(emptyList()),
                     runCatching { dao.forgottenFavorites().first().map { it.toSongItem() } }.getOrDefault(emptyList()),
@@ -95,7 +103,9 @@ internal class WatchContent(
                     shelfSongs(feed, LISTEN_SHELF, "Listen again"),
                     runCatching {
                         val monthAgo = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
-                        dao.mostPlayedSongs(fromTimeStamp = monthAgo, limit = WatchProtocol.MAX_ITEMS).first()
+                        dao
+                            .mostPlayedSongs(fromTimeStamp = monthAgo, limit = WatchProtocol.MAX_ITEMS)
+                            .first()
                             .map { it.toSongItem() }
                     }.getOrDefault(emptyList()),
                 ).take(WatchProtocol.MAX_ITEMS)
@@ -151,7 +161,7 @@ internal class WatchContent(
             val sectionNodes = ArrayList<Node>()
             val sectionKinds = HashMap<Int, Kind>()
             var dynamicId = DYNAMIC_FIRST
-                            for (section in feed) {
+            for (section in feed) {
                 if (rootEntries.size >= WatchProtocol.MAX_ROOT || dynamicId > WatchNodeBook.MAX_NODE) break
                 if (section.title in seenTitles) continue
                 val songs =
@@ -245,7 +255,15 @@ internal class WatchContent(
         }
 
     /** The playing track's dominant artwork colour (RGB565) for the watch's player glow. */
-    suspend fun colourOf(song: SongItem): Int = colours.of(song.thumbnail, "now:${song.id}")
+    suspend fun coverOf(song: SongItem): ArtworkColours.Sample {
+        val seed = "now:" + song.id
+        val primary = colours.sample(song.thumbnail, seed)
+        if (primary.pixels != null || song.isLocal || song.isUploaded || !videoId.matches(song.id)) return primary
+        val fallback = "https://i.ytimg.com/vi/" + song.id + "/mqdefault.jpg"
+        return if (fallback == song.thumbnail) primary else colours.sample(fallback, seed)
+    }
+
+    private val videoId = Regex("[a-zA-Z0-9_-]{11}")
 
     /**
      * The phone's best matches for a name typed on the watch, as the watch's list. A `SongItem` from the search goes
@@ -308,7 +326,9 @@ internal class WatchContent(
     private suspend fun exploreNode(): Pair<Node, List<Node>> {
         val page = runCatching { repository.getHomePageData(browseId = "FEmusic_moods_and_genres") }.getOrNull()
         val tiles =
-            page?.sections.orEmpty()
+            page
+                ?.sections
+                .orEmpty()
                 .flatMap { it.items }
                 .filterIsInstance<PlaylistItem>()
                 .distinctBy { it.id }
@@ -370,7 +390,8 @@ internal class WatchContent(
         browseId: String,
         title: String,
     ): List<SongItem> =
-        sections.orEmpty()
+        sections
+            .orEmpty()
             .filter { it.browseId?.startsWith(browseId) == true || it.title.equals(title, ignoreCase = true) }
             .flatMap { it.items.filterIsInstance<SongItem>() }
             .distinctBy { it.id }
@@ -401,8 +422,8 @@ internal class WatchContent(
 }
 
 /**
- * The dominant colour of an item's artwork, RGB565, cached per URL. It never leaves the phone as an image: the watch
- * only gets the 16-bit colour for its row, or for the player's glow.
+ * Library rows use RGB565 colours. The current track can also supply a
+ * 48-by-48 thumbnail or a compact, filtered background for the player.
  */
 internal class ArtworkColours(
     private val context: Context,
@@ -413,28 +434,98 @@ internal class ArtworkColours(
         const val BUCKETS = 4096
     }
 
-    private val cache = LinkedHashMap<String, Int>()
+    class Sample(
+        val colour: Int,
+        val rows: Long = 0L,
+        val pixels: ByteArray? = null,
+        val roles: List<Int> = emptyList(),
+    )
+
+    private val failedUntil = LinkedHashMap<String, Long>()
+    private val cache = LinkedHashMap<String, Sample>()
     private val lock = Mutex()
 
     suspend fun of(
         url: String?,
         seed: String,
-    ): Int {
-        if (url.isNullOrBlank()) return fallback(seed)
-        lock.withLock { cache[url] }?.let { return it }
+    ): Int = sample(url, seed, thumbnail = false).colour
+
+    suspend fun sample(
+        url: String?,
+        seed: String,
+        thumbnail: Boolean = true,
+    ): Sample {
+        if (url.isNullOrBlank()) return Sample(fallback(seed))
+        // Library rows only use colour. Keep a single thumbnail for the current track.
+        val key = if (thumbnail) "cover:$url" else url
+        lock
+            .withLock {
+                if (thumbnail && android.os.SystemClock.elapsedRealtime() < (failedUntil[key] ?: 0L)) return Sample(fallback(seed))
+                cache[key]
+            }?.let { return it }
         val colour =
             runCatching {
+                val builder = ImageRequest.Builder(context)
                 val request =
-                    ImageRequest
-                        .Builder(context)
-                        .data(url)
+                    (if (thumbnail) builder.artworkColors(url) else builder.data(url))
                         .allowHardware(false)
                         .build()
-                val result = imageLoader.execute(request) as? SuccessResult ?: return@runCatching fallback(seed)
-                dominant(result.image.toBitmap())
-            }.getOrDefault(fallback(seed))
+                val result = imageLoader.execute(request) as? SuccessResult ?: return@runCatching Sample(fallback(seed))
+                val bitmap = result.image.toBitmap()
+                val sample = dominant(bitmap)
+                if (!thumbnail) return@runCatching sample
+                val size = minOf(bitmap.width, bitmap.height)
+                val square = Bitmap.createBitmap(bitmap, (bitmap.width - size) / 2, (bitmap.height - size) / 2, size, size)
+                val thumb = Bitmap.createScaledBitmap(square, 48, 48, true)
+                if (square !== bitmap && square !== thumb) square.recycle()
+                val pixels = IntArray(48 * 48)
+                thumb.getPixels(pixels, 0, 48, 0, 0, 48, 48)
+                if (thumb !== bitmap) thumb.recycle()
+                val bytes = ByteArray(pixels.size * 2)
+                pixels.forEachIndexed { i, colour ->
+                    val rgb = WatchProtocol.rgb565(colour)
+                    bytes[i * 2] = rgb.toByte()
+                    bytes[i * 2 + 1] = (rgb shr 8).toByte()
+                }
+                // Use the same artwork request and scoring as PlaybackViewModel.
+                runCatching {
+                    val swatches =
+                        PlayerColorExtractor
+                            .quantizePixels(pixels)
+                            .entries
+                            .sortedByDescending { it.value }
+                            .map { it.key }
+                    val seedColor = selectArtworkSeedColor(bitmap.width, bitmap.height, bitmap::getPixel)
+                    val contrast =
+                        if (android.os.Build.VERSION.SDK_INT >= 34) {
+                            context.getSystemService(android.app.UiModeManager::class.java)?.contrast ?: 0f
+                        } else {
+                            0f
+                        }
+                    val scheme = themeColorScheme(seedColor, true, Settings.shared.themePaletteStyle, contrast.toDouble())
+                    val roles =
+                        with(scheme) {
+                            listOf(surfaceContainer, onPrimary, secondaryContainer, onSecondaryContainer, onSurface)
+                                .map { WatchProtocol.rgb565(it.toArgb()) }
+                        }
+                    val palette =
+                        WatchProtocol.gradientColors(
+                            swatches,
+                            listOf(scheme.primary, scheme.tertiary, scheme.secondary, scheme.primaryContainer)
+                                .map { it.toArgb() },
+                        )
+                    Sample(WatchProtocol.rgb565(scheme.primary.toArgb()), palette, bytes, roles)
+                }.getOrElse { Sample(sample.colour, sample.rows, bytes) }
+            }.getOrElse { Sample(fallback(seed)) }
         lock.withLock {
-            cache[url] = colour
+            if (thumbnail && colour.pixels == null) {
+                failedUntil[key] = android.os.SystemClock.elapsedRealtime() + 15_000L
+                if (failedUntil.size > 16) failedUntil.remove(failedUntil.keys.first())
+                return colour
+            }
+            failedUntil.remove(key)
+            if (thumbnail) cache.keys.removeAll { it.startsWith("cover:") }
+            cache[key] = colour
             while (cache.size > 400) cache.remove(cache.keys.first())
         }
         return colour
@@ -445,7 +536,7 @@ internal class ArtworkColours(
      * colourful they are, so a grey or white background does not outvote the sleeve's real colour; transparent,
      * near-black and blown-out pixels are skipped. The bucket's own average is returned, not its centre.
      */
-    private fun dominant(bitmap: Bitmap): Int {
+    private fun dominant(bitmap: Bitmap): Sample {
         val scaled =
             if (bitmap.width > 24 || bitmap.height > 24) {
                 Bitmap.createScaledBitmap(bitmap, 24, 24, false)
@@ -454,6 +545,7 @@ internal class ArtworkColours(
             }
         val pixels = IntArray(scaled.width * scaled.height)
         scaled.getPixels(pixels, 0, scaled.width, 0, 0, scaled.width, scaled.height)
+        val rows = WatchProtocol.coverRows(pixels, scaled.width, scaled.height)
         if (scaled !== bitmap) scaled.recycle()
         val weight = IntArray(BUCKETS)
         val red = IntArray(BUCKETS)
@@ -484,14 +576,14 @@ internal class ArtworkColours(
             if (count[key] == 0) continue
             if (best < 0 || weight[key] > weight[best]) best = key
         }
-        if (best < 0) return WatchProtocol.rgb565(Color.HSVToColor(floatArrayOf(210f, 0.4f, 0.7f)))
+        if (best < 0) return Sample(WatchProtocol.rgb565(Color.HSVToColor(floatArrayOf(210f, 0.4f, 0.7f))), rows)
         val argb =
             Color.rgb(
                 red[best] / count[best],
                 green[best] / count[best],
                 blue[best] / count[best],
             )
-        return WatchProtocol.rgb565(argb)
+        return Sample(WatchProtocol.rgb565(argb), rows)
     }
 
     private fun fallback(seed: String): Int {

@@ -236,7 +236,7 @@ impl Item {
 
 /// What a frame changed; the device redraws only that.
 /// One place the phone can play the sound.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Output {
     pub id: u8,
     /// [`OUT_PHONE`], [`OUT_EARPHONES`], [`OUT_CAST`] or [`OUT_WATCH`].
@@ -762,6 +762,10 @@ impl Model {
         // The one in use has to be one of the rows (or `NONE` while the phone decides).
         if sel != NONE && !rows.iter().take(n).any(|o| o.id == sel) {
             return Effect::default();
+        }
+        if self.output_sel == sel && self.output_count == n as u8 && self.outputs == rows {
+            // A repeated reply still acknowledges the request, but does not invalidate the list.
+            return Effect { outputs: true, ..Effect::default() };
         }
         self.outputs = rows;
         self.output_count = n as u8;

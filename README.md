@@ -1,38 +1,52 @@
 # Metrolist for the CMF Watch Pro 2
 
-**Your YouTube Music library on your wrist, and a player that runs the phone.** Browse what you actually have —
-downloads, playlists, albums, artists — start a song from the watch, then control it without pulling the phone out:
-play/pause, previous/next, the phone's volume and its queue, with the artwork's colour glowing behind the button.
+Browse your Metrolist library, search for a song and control playback on the CMF Watch Pro 2. Choose **Play on** to switch between the phone, a connected output and the watch speaker.
 
 [**Download the Android app (APK)**](https://github.com/krtkygpta/metrolist/releases/latest) ·
 [watch app package](https://github.com/krtkygpta/metrolist/releases/latest) ·
 [how it talks to the phone](apps/metrolist/ANDROID_COMPANION.md)
 
-<img src="apps/metrolist/shots/player.jpg" width="330" alt="The player on the watch: Photograph by Ed Sheeran, a paused glowing play button, Volume and Queue below">
+<img src="apps/metrolist/shots/player.png" width="300" alt="Now playing with album artwork, playback controls and a seek bar">
 
-No account, sign-in, cookie, token, track URL or file path ever crosses the Bluetooth link — only titles, artists, one
-16-bit colour and the play state. The audio always plays on the phone; the watch is a remote with a library on it.
+The phone handles YouTube Music sign-in and playback. It sends track details, colours and artwork to the watch over Bluetooth. When you select the watch speaker, it also streams audio.
 
 ## What you get
 
-- **A player that matches the record.** The sleeve's dominant colour glows behind the play button in concentric bands
-  (the watch's LVGL has no gradient), the same colour fills the progress ring, and the controls are see-through so the
-  glow reads through them. Long titles scroll round instead of being cut off.
-- **Skip, pause, resume from the wrist.** Previous / play-pause / next, plus the phone's own volume and queue: a capsule
-  that follows the phone's volume (drag it or turn the crown) and up to 20 queue entries you can jump to.
+- **Material You and Soft Focus.** Match the player to the album palette or use a blurred cover. The app menus have a separate colour setting.
+- **Playback controls.** Drag to seek, turn the crown for volume or jump to any of the first 20 songs in the queue.
 - **A library that is really yours.** The watch lists the categories the phone's Metrolist has content for, and opens
   downloads, playlists, albums and artists; empty shelves such as Quick picks stay off the watch. Picking a song
   starts a queue from there.
 - **A page next to the watch face.** Long press the app's row in Apps → Add page, and the player sits one swipe from
   the face with no browsing around it.
-- **One pairing, nothing disturbed.** The link reuses the watch's existing bond through the app channel, so Nothing X
-  keeps working and there is no second "Paired" popup.
+- **Pairing.** Metrolist uses the existing watch bond. Enable the link under **Settings → Watch** on Android.
 
 ## Screenshots
 
-| The player | Library | The queue |
-|---|---|---|
-| <img src="apps/metrolist/shots/player.jpg" width="290" alt="Player screen"> | <img src="apps/metrolist/shots/home.jpg" width="290" alt="Metrolist categories"> | <img src="apps/metrolist/shots/queue.jpg" width="290" alt="Queue screen"> |
+| Home | Now playing | Soft Focus | Queue |
+|---|---|---|---|
+| <img src="apps/metrolist/shots/home.png" width="205" alt="Home"> | <img src="apps/metrolist/shots/player.png" width="205" alt="Now playing"> | <img src="apps/metrolist/shots/blur.png" width="205" alt="Soft Focus"> | <img src="apps/metrolist/shots/queue.png" width="205" alt="Queue"> |
+
+<details>
+<summary>Playback, navigation, themes and empty screens</summary>
+
+| Play on | Volume | Equalizer | Paused |
+|---|---|---|---|
+| <img src="apps/metrolist/shots/devices.png" width="205" alt="Play on"> | <img src="apps/metrolist/shots/volume.png" width="205" alt="Volume"> | <img src="apps/metrolist/shots/eq.png" width="205" alt="Equalizer"> | <img src="apps/metrolist/shots/paused.png" width="205" alt="Paused"> |
+
+| Crown navigation | Search | Library | Songs |
+|---|---|---|---|
+| <img src="apps/metrolist/shots/scroll.png" width="205" alt="Crown navigation"> | <img src="apps/metrolist/shots/search.png" width="205" alt="Search"> | <img src="apps/metrolist/shots/library.png" width="205" alt="Library"> | <img src="apps/metrolist/shots/songs.png" width="205" alt="Songs"> |
+
+| Theme | App color | Accent only | Player theme |
+|---|---|---|---|
+| <img src="apps/metrolist/shots/theme.png" width="205" alt="Theme"> | <img src="apps/metrolist/shots/colors.png" width="205" alt="App color"> | <img src="apps/metrolist/shots/accent.png" width="205" alt="Accent only"> | <img src="apps/metrolist/shots/soft.png" width="205" alt="Player theme"> |
+
+| Waiting for phone | Loading songs | Empty queue | Empty library |
+|---|---|---|---|
+| <img src="apps/metrolist/shots/waiting.png" width="205" alt="Waiting for phone"> | <img src="apps/metrolist/shots/loading.png" width="205" alt="Loading songs"> | <img src="apps/metrolist/shots/empty.png" width="205" alt="Empty queue"> | <img src="apps/metrolist/shots/no-library.png" width="205" alt="Empty library"> |
+
+</details>
 
 ## Install
 

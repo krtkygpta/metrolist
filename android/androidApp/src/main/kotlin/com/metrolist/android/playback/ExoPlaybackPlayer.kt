@@ -403,7 +403,9 @@ class ExoPlaybackPlayer(
     private val pendingVolumeLogs = mutableMapOf<Player, Job>()
     private val systemAudioEffects = SystemAudioEffects(this.context)
     private var sharedAudioSessionId = Util.generateAudioSessionIdV21(this.context)
-    private var exo = createPlayer()
+
+    @Volatile
+    private var exo: ExoPlayer = createPlayer()
     private val _playbackState = MutableStateFlow(exo.playbackState)
     private val tempoPitchLock = Any()
     private val eventLogger = EventLogger(MUSIC_VIDEO_TAG)
@@ -417,6 +419,14 @@ class ExoPlaybackPlayer(
     private val offloadSleepStallTracker = OffloadSleepStallTracker()
     private val progressWatchdog = PlaybackProgressWatchdog()
     private var audioOutputEnabled = true
+    private var watchOutput = false
+
+    internal fun setWatchOutput(enabled: Boolean) {
+        if (watchOutput == enabled) return
+        watchOutput = enabled
+        applyPlaybackGains()
+    }
+
     private var outputRecoveryState = AudioOutputRecoveryState()
     private val a2dpMonitor = BluetoothA2dpMonitor(this.context) { maybeRecoverAudioOutput(a2dpStateChanged = true) }
 
@@ -433,7 +443,8 @@ class ExoPlaybackPlayer(
                 context,
                 normalization,
                 // The watch's speaker, when it is the output: a tee that copies the player's PCM (`WatchSpeaker.kt`).
-                com.metrolist.android.watch.WatchTeeAudioProcessor(),
+                com.metrolist.android.watch
+                    .WatchTeeAudioProcessor { createdPlayer === exo },
                 onAudioOutputEvent = { event, details ->
                     scope.launch {
                         recordPlaybackState(
@@ -1543,8 +1554,7 @@ class ExoPlaybackPlayer(
     }
 
     /** The AudioTrack's own routed device first: the cached signal is up to a second old and outlives its track. */
-    private fun routedDeviceId(): Int? =
-        DiagnosticAudioOutput.routedDeviceId() ?: routedAudioDeviceId ?: preferredAudioDevice?.id
+    private fun routedDeviceId(): Int? = DiagnosticAudioOutput.routedDeviceId() ?: routedAudioDeviceId ?: preferredAudioDevice?.id
 
     override fun outputDeviceId(): Int? = routedDeviceId()
 
@@ -2124,7 +2134,7 @@ class ExoPlaybackPlayer(
             }
         val normalizationGain = normalizationProcessors[player]?.normalizationGain
         val canOffload =
-            player === exo && normalizationGain != null &&
+            !watchOutput && player === exo && normalizationGain != null &&
                 (nextPlaylistIndex == C.INDEX_UNSET || nextResource.normalizationGain() == 1f) &&
                 AudioOffloadEligibility(
                     equalizer = EqualizerProfiles.configuration,
@@ -2175,14 +2185,14 @@ class ExoPlaybackPlayer(
         nextPlayer?.let { updateOffloadPreferences(it) }
         exo.volume =
             playbackOutputGain(
-                effectivePlaybackVolume(_volume.value, audioOutputEnabled),
+                effectivePlaybackVolume(_volume.value, audioOutputEnabled && !watchOutput),
                 sleepTimerGain,
                 transitionGain,
             )
         nextPlayer?.let { player ->
             player.volume =
                 playbackOutputGain(
-                    effectivePlaybackVolume(_volume.value, audioOutputEnabled),
+                    effectivePlaybackVolume(_volume.value, audioOutputEnabled && !watchOutput),
                     sleepTimerGain,
                     nextTransitionGain,
                 )

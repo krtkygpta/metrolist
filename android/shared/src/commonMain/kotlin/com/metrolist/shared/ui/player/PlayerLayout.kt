@@ -361,6 +361,9 @@ internal fun TabletPlayerContent(
                                     }
                                 }
                                 if (compactWidth) Spacer(Modifier.weight(1f))
+                                if (!isTv && !isListenTogetherGuest) {
+                                    platform.PlaybackOutputButton(Modifier.size(topButtonSize).playerControlBlend())
+                                }
                                 if (!isTv && !isListenTogetherGuest && platform.supportsCasting &&
                                     Settings.shared.isPlayerCastButtonVisible
                                 ) {

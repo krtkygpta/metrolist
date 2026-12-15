@@ -46,6 +46,9 @@ interface PlayerPlatform {
     fun artworkCrossfade(currentSongId: String?): PlayerArtworkCrossfade
 
     @Composable
+    fun PlaybackOutputButton(modifier: Modifier) {}
+
+    @Composable
     fun rememberCastDialogLauncher(onShowCastDialog: () -> Unit): () -> Unit
 
     @Composable

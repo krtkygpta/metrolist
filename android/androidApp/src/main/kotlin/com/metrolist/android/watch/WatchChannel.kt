@@ -42,6 +42,9 @@ internal class WatchChannel(
     context: Context,
     private val device: BluetoothDevice,
 ) {
+    // Pin app messages to the verified slot. A close followed by another app
+    // opening must never redirect outstanding audio to that app.
+    @Volatile var metrolistSlot: Int? = null
     val events = Channel<ByteArray>(Channel.BUFFERED)
 
     @Volatile
@@ -196,7 +199,9 @@ internal class WatchChannel(
                         }
                     }
 
-                    SHELL_N -> shell.trySend(value)
+                    SHELL_N -> {
+                        shell.trySend(value)
+                    }
                 }
             }
 
@@ -305,9 +310,16 @@ internal class WatchChannel(
         subscribe(CMD_N)
         subscribe(SHELL_N)
         val reply = at("AT GETSECRET")
-        val match = Regex("GETSECRET:([0-9A-Fa-f]{32})").find(reply)
-            ?: error("No channel key: the firmware needs the patched stub with K")
-        key = ByteArray(16) { match.groupValues[1].substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val match =
+            Regex("GETSECRET:([0-9A-Fa-f]{32})").find(reply)
+                ?: error("No channel key: the firmware needs the patched stub with K")
+        key =
+            ByteArray(16) {
+                match.groupValues[1]
+                    .substring(it * 2, it * 2 + 2)
+                    .toInt(16)
+                    .toByte()
+            }
         connected = true
         statusJob = linkScope.launch { demux() }
         pumpJob = linkScope.launch { pump() }
@@ -356,7 +368,10 @@ internal class WatchChannel(
     }
 
     /** One generic firmware-channel exchange, used by the bundled app installer. */
-    suspend fun call(opcode: Int, payload: ByteArray): ByteArray? = request(opcode, payload)
+    suspend fun call(
+        opcode: Int,
+        payload: ByteArray,
+    ): ByteArray? = request(opcode, payload)
 
     /** The negotiated MTU; the installer needs room for a sealed 128-byte DATA frame. */
     fun mtuBytes(): Int = mtu
@@ -370,9 +385,11 @@ internal class WatchChannel(
      */
     suspend fun send(data: ByteArray): Int {
         require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
+        val slot = metrolistSlot ?: return -1
         var pause = 20L
         repeat(ATTEMPTS) { attempt ->
-            val status = deliver(data)
+            if (!connected || metrolistSlot != slot) return -1
+            val status = deliver(data, slot)
             if (status == FirmwareChannel.STATUS_OK) return status
             if (attempt < ATTEMPTS - 1) {
                 delay(pause)
@@ -391,7 +408,8 @@ internal class WatchChannel(
         require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
         val k = key ?: return false
         if (!connected) return false
-        val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
+        val slot = metrolistSlot ?: return false
+        val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(slot.toByte()) + data, k)
         return enqueue(Outgoing(sealed, CompletableDeferred()), front = false)
     }
 
@@ -409,13 +427,21 @@ internal class WatchChannel(
     }
 
     /** One `MSG` frame on the wire, and the status the stub answered it with. */
-    private suspend fun deliver(data: ByteArray): Int {
+    private suspend fun deliver(
+        data: ByteArray,
+        slot: Int,
+    ): Int {
         require(data.size in 1..WatchProtocol.MAX_MESSAGE) { "a watch message is 1..128 bytes" }
         val k = key ?: return -1
-        val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(0xFF.toByte()) + data, k)
+        val sealed = FirmwareChannel.frame(FirmwareChannel.MSG, byteArrayOf(slot.toByte()) + data, k)
         val done = CompletableDeferred<Int>()
         if (!enqueue(Outgoing(sealed, done), front = false)) return -1
-        return withTimeoutOrNull(MSG_REPLY_MS) { done.await() } ?: -1
+        // Status replies are ordered and have no request ID. Never replay an
+        // unacknowledged command into a queue whose replies are now ambiguous.
+        return withTimeoutOrNull(MSG_REPLY_MS) { done.await() } ?: run {
+            connected = false
+            -1
+        }
     }
 
     /**
@@ -431,7 +457,8 @@ internal class WatchChannel(
         while (true) {
             val out = nextPending() ?: break
             while (true) {
-                while (!takeFlight()) delay(2)
+                while (connected && !takeFlight()) delay(2)
+                if (!connected) return
                 if (writeFrame(out.sealed, out)) break
                 // `writeFrame` took its place back out of `waiters` when the write did not start, so nothing else is
                 // owed here. A link that is gone ends the frame; a busy one gets another try in a moment.
@@ -593,7 +620,7 @@ internal class WatchChannel(
         private const val WRITE_BACKOFF_MS = 4L
 
         /** How long one message's status may take before the frame counts as lost: the watch answers in an interval. */
-        private const val MSG_REPLY_MS = 600L
+        private const val MSG_REPLY_MS = 2_500L
 
         /** Tries at one frame before it is given up on. */
         private const val ATTEMPTS = 4
