@@ -138,3 +138,8 @@ Either way the APK carries a v1 (JAR), v2 and v3 signature.
 
 `apps/` is MIT, like the rest of the FMC apps repository. `android/` is GPL-3.0, inherited from Metrolist; see
 `android/LICENSE`.
+
+## Credits
+
+- [arnav-kr](https://github.com/arnav-kr) - playback recovery, speaker streaming, the equalizer, player themes and
+  the watch navigation (PR #1).
