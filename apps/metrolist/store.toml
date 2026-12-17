@@ -1,5 +1,5 @@
 name = "Metrolist"
 summary = "Search your library, control playback and stream music to the watch speaker"
-version = "0.13.13"
+version = "0.13.14"
 author = "CMF Tech Community"
 screenshots = ["shots/player.png", "shots/home.png", "shots/blur.png", "shots/queue.png", "shots/devices.png", "shots/eq.png", "shots/search.png", "shots/theme.png"]

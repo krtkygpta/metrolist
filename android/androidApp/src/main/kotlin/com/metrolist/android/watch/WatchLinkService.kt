@@ -249,9 +249,11 @@ class WatchLinkService : Service() {
     }
 
     /**
-     * Holds the link only while [linkWanted] is true: the switch is on and there is something to serve (playing
-     * songs, the app on screen, the watch as the output, a recent watch session, an install or a test). Between two
-     * uses it drops the link and leaves the foreground; the loop stays to bring it back.
+     * Holds the link while [linkWanted] is true: playing songs, the app on screen, the watch app open on the watch,
+     * the watch as the output, a recent watch session, an install or a test. Between two uses it keeps *searching*
+     * instead of parking: every [PROBE_MS] the phone tries a short link, and the watch's loader answers whether the
+     * app is open on the watch. If it is, the session attaches and the link is kept; otherwise the attempt is
+     * dropped until the next probe. The foreground service (and its notification) stays while the switch is on.
      */
     private suspend fun followLink() {
         while (currentCoroutineContext().isActive) {
@@ -272,11 +274,34 @@ class WatchLinkService : Service() {
                 }
                 continue
             }
-            connectJob?.cancel()
-            connectJob?.join()
-            connectJob = null
-            withContext(Dispatchers.Main.immediate) { if (!linkWanted()) park() }
-            withTimeoutOrNull(LINK_POLL_MS) { player.isPlaying.first { it } }
+            if (!WatchSettings.enabled(this)) {
+                withContext(Dispatchers.Main.immediate) { park() }
+                stopSelf()
+                return
+            }
+            // Probe mode: keep searching in the background, holding nothing.
+            if (!withContext(Dispatchers.Main.immediate) { ensureForeground() }) {
+                stopSelf()
+                return
+            }
+            setPhase(WatchLinkPhase.STANDBY, detail = "Searching for the watch")
+            var waited = 0L
+            while (waited < PROBE_MS && !linkWanted()) {
+                delay(LINK_POLL_MS)
+                waited += LINK_POLL_MS
+            }
+            if (linkWanted()) continue
+            connectJob = scope.launch { runLink() }
+            // Long enough for an in-range watch to connect and its loader to answer the app-open ping.
+            delay(PROBE_HOLD)
+            if (!linkWanted()) {
+                connectJob?.cancel()
+                connectJob?.join()
+                connectJob = null
+                if (WatchLinkState.status.value.phase == WatchLinkPhase.ERROR) {
+                    setPhase(WatchLinkPhase.STANDBY, detail = "Searching for the watch")
+                }
+            }
         }
     }
 
@@ -400,7 +425,14 @@ class WatchLinkService : Service() {
                 setPhase(WatchLinkPhase.CONNECTED)
                 lastNow = null
                 buildContent()
-                if (watchAppOpen(link)) send(link, "M1Y".encodeToByteArray(), "artwork preference")
+                if (watchAppOpen(link)) {
+                    // The app is open on the watch even though no frame has arrived (it opened before the phone
+                    // connected): attach as if its hello had come in, so the probe keeps this link.
+                    attachPlayer(link, fresh = true)
+                    lastNow = null
+                    sendNow(link, snapshot())
+                    send(link, "M1Y".encodeToByteArray(), "artwork preference")
+                }
                 backoff = 1_000L
                 coroutineScope {
                     launch { publishState(link) }
@@ -565,7 +597,14 @@ class WatchLinkService : Service() {
                     // Keep polling events, but avoid reading an unrelated app's header every 250 ms.
                     lastProbeSlot = status.first
                     probeAfter = SystemClock.elapsedRealtime() + 5000L
-                    if (watchAppOpen(link)) send(link, "M1Y".encodeToByteArray(), "artwork preference")
+                    if (watchAppOpen(link)) {
+                    // The app is open on the watch even though no frame has arrived (it opened before the phone
+                    // connected): attach as if its hello had come in, so the probe keeps this link.
+                    attachPlayer(link, fresh = true)
+                    lastNow = null
+                    sendNow(link, snapshot())
+                    send(link, "M1Y".encodeToByteArray(), "artwork preference")
+                }
                 }
             }.onFailure { Log.w(TAG, "watch event poll failed", it) }
         }
@@ -1623,6 +1662,11 @@ class WatchLinkService : Service() {
 
         /** How long the loop sleeps when nothing can wake it sooner. */
         private const val LINK_POLL_MS = 5_000L
+
+    // The background search cadence: a probe every PROBE_MS, held PROBE_HOLD so an in-range watch can connect and
+    // its loader can answer whether the app is open on the watch.
+    private const val PROBE_MS = 15_000L
+    private const val PROBE_HOLD = 6_000L
 
         /** A watch app that sent nothing for this long is not being used: the link may park again. */
         private const val WATCH_IDLE_MS = 60_000L

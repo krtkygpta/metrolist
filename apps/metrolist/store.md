@@ -1,3 +1,6 @@
+Category: Media & Audio
+Companion: Companion Needed
+
 # Metrolist
 
 Browse your YouTube Music library on the CMF Watch Pro 2. The [Metrolist Android app](https://github.com/krtkygpta/metrolist/releases/latest) handles sign-in and playback.
@@ -8,6 +11,10 @@ Browse your YouTube Music library on the CMF Watch Pro 2. The [Metrolist Android
 - **Library** lists the shelves available on your phone. Tap a song to play it and queue the songs that follow.
 - **Search** lets you type a song name on the watch.
 - **Theme** lets you choose Material You or Soft Focus for the player. The menus can follow the phone colours or use a fixed accent.
+
+## Requirements
+
+- **Metrolist for Android** is the required companion: it handles YouTube Music sign-in, playback, artwork, the Bluetooth link and the watch App Loader. Install the latest APK from the [Metrolist releases](https://github.com/krtkygpta/metrolist/releases/latest). The watch app is a remote screen and speaker for it and does not work standalone.
 
 Long press Metrolist in Apps to add a widget or put the player on a page next to the watch face.
 

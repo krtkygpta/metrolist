@@ -11,6 +11,8 @@ use cmf_wp2_app::stock::{self, CIRCLE, GREY, ROW_BG, ROW_W, SCREEN, WHITE};
 pub const F24: u8 = 1;
 /// The heavier face of the headings: the stock set has no bold, and this is its heaviest text face.
 pub const F36: u8 = 2;
+/// The seek overlay's clock face.
+pub const F48: u8 = 3;
 /// Bytes one widget group can take: flush first when fewer are left.
 const GROUP: usize = 620;
 /// `Event.y` of an LVGL CLICKED event.
@@ -39,6 +41,21 @@ const TITLE_H: i32 = 52;
 const ARTIST_Y: i16 = -114;
 const ARTIST_H: i32 = 32;
 const PILL_3X: i16 = 100;
+
+// The Disc player's own layout, measured off the reference (a 466 px face): a big play disc with a clear gap to the
+// radial progress ring around it, the skips beside it, and the two pill-shaped controls low on the face.
+const D_DISC: i32 = 128;
+const D_RING: i32 = 162;
+const D_RING_W: i32 = 5;
+const D_DISC_Y: i16 = -10;
+const D_SIDE: i32 = 92;
+const D_SIDE_X: i16 = 158;
+const D_BOTTOM_Y: i16 = 146;
+const D_TITLE_Y: i16 = -170;
+const D_ARTIST_Y: i16 = -134;
+const D_PILL_X: i16 = 60;
+const D_PILL_W: i32 = 96;
+const D_PILL_H: i32 = 76;
 
 /// Wire volume is a percentage. A crown step moves five percent.
 pub const VOL_STEPS: i32 = 100;
@@ -106,8 +123,19 @@ pub struct Screen {
     pub prev: Obj,
     pub play: Obj,
     pub next: Obj,
+    /// The player's two bottom pills: the sound settings and the "Play on" outputs. The volume is the crown.
     pub vol: Obj,
     pub queue_btn: Obj,
+    /// The play button's progress circle (`ROOT` for a theme without one, or when the loader has no arc).
+    pub ring: Obj,
+    /// The Disc player's uncompleted track ring: its own arc, so both bands share a centreline.
+    ring_track: Obj,
+    /// The fallback colour the player was built with (0 when the accent decides).
+    primary: i32,
+    /// The seek overlay (built hidden on every player): the big ring and the two time labels.
+    pub seek_ring: Obj,
+    pub seek_time: Obj,
+    pub seek_total: Obj,
     /// The player's Output pill: it opens the "Play on" page.
     pub out_btn: Obj,
     /// The queue screen's fixed Back pill (`ROOT` elsewhere): it only goes back.
@@ -159,6 +187,12 @@ const EMPTY: Screen = Screen {
     next: ROOT,
     vol: ROOT,
     queue_btn: ROOT,
+    ring: ROOT,
+    ring_track: ROOT,
+    primary: 0,
+    seek_ring: ROOT,
+    seek_time: ROOT,
+    seek_total: ROOT,
     out_btn: ROOT,
     back_btn: ROOT,
     pause_icon: ROOT,
@@ -195,7 +229,8 @@ fn room(b: &mut Batch, flush: Flush) -> Result<(), LvError> {
 pub fn fonts(b: &mut Batch) -> Result<(), LvError> {
     stock::font(b)?;
     b.font(F24, StockFont::F24M)?;
-    b.font(F36, StockFont::F36M)
+    b.font(F36, StockFont::F36M)?;
+    b.font(F48, StockFont::F48M)
 }
 
 /// Once, first: the system font and white text for everything.
@@ -345,6 +380,9 @@ fn heading(b: &mut Batch, flush: Flush, page: Obj, text: &str) -> Result<Obj, Lv
 
 // Store coverage only. Each screen uses disjoint slices of one RGB565
 // scratch buffer, reused only after the old LVGL page has been deleted.
+// The player is the largest user: 576 px for the play glyph, then four
+// 26x26 control glyphs (the skips and the two pills).
+const IMAGE_AREA: usize = 4032;
 struct Mask {
     w: u16,
     start: usize,
@@ -366,13 +404,13 @@ const fn mask<const N: usize>(src: &[u16], orange: bool) -> [u8; N] {
 fn image_area(start: usize, n: usize) -> &'static mut [u16] {
     #[cfg(not(test))]
     unsafe {
-        static mut BUFFER: [u16; 3088] = [0; 3088];
-        assert!(start + n <= 3088);
+        static mut BUFFER: [u16; IMAGE_AREA] = [0; IMAGE_AREA];
+        assert!(start + n <= IMAGE_AREA);
         core::slice::from_raw_parts_mut(core::ptr::addr_of_mut!(BUFFER).cast::<u16>().add(start), n)
     }
     #[cfg(test)]
     {
-        assert!(start + n <= 3088);
+        assert!(start + n <= IMAGE_AREA);
         std::boxed::Box::leak(std::vec![0u16;n].into_boxed_slice())
     }
 }
@@ -466,7 +504,8 @@ static SOFT: Mask = Mask {
     ),
 };
 // Small solid glyphs use native objects. RGB565 images would expose their
-// rectangular matte on the translucent controls.
+// rectangular matte on the translucent controls (and the loader keeps only 8
+// images per page, which the artwork's strips already use most of).
 fn action(
     b: &mut Batch,
     flush: Flush,
@@ -508,6 +547,7 @@ fn action(
         b.flags(o, &[], &[Flag::Clickable, Flag::Scrollable])
     };
     match kind {
+        // The skips: a bar and a triangle, the triangle facing the way the song moves.
         0 | 1 => {
             let dir = if kind == 0 { -1 } else { 1 };
             stroke(16 * dir, 0, 6, 38, 3)?;
@@ -521,6 +561,16 @@ fn action(
                 )?;
             }
         }
+        // The queue's dots: three lines, the last short.
+        2 => {
+            for y in [-12, -2, 8] {
+                stroke(-7, y, 23, 4, 2)?;
+            }
+            stroke(12, 0, 4, 24, 2)?;
+            stroke(15, -10, 8, 4, 2)?;
+            stroke(7, 10, 13, 10, 5)?;
+        }
+        // The sound: a speaker box, a stepped cone and two waves.
         4 => {
             stroke(-13, 0, 8, 14, 2)?;
             for i in 0..6 {
@@ -533,14 +583,7 @@ fn action(
                 }
             }
         }
-        2 => {
-            for y in [-12, -2, 8] {
-                stroke(-7, y, 23, 4, 2)?;
-            }
-            stroke(12, 0, 4, 24, 2)?;
-            stroke(15, -10, 8, 4, 2)?;
-            stroke(7, 10, 13, 10, 5)?;
-        }
+        // The outputs: a phone with a watch beside it.
         _ => {
             stroke(0, -13, 36, 4, 2)?;
             for side in [-1, 1] {
@@ -602,41 +645,14 @@ const fn glyph(kind: u8) -> [u16; 24 * 24] {
     while i < pixels.len() {
         let x = (i % 24) as i32;
         let y = (i / 24) as i32;
-        let d = (y - 11).abs();
-        let r = (x - 9) * (x - 9) + (y - 9) * (y - 9);
         let ink = match kind {
             0 => {
                 pixels[i] = back_pixel(x, y);
                 false
             }
-            1 => {
-                // Fit the rounded player silhouette into the menu icon, centred by visual weight.
-                if x >= 4 && x < 24 {
-                    let src = ((y * 5 / 2) * 50 + (x - 4) * 5 / 2) as usize;
-                    let alpha = ((bitmaps::PLAY_ARROW.px[src] >> 5) & 63) as u32;
-                    let bg = ROW_BG as u32;
-                    let rb = (bg & 0xf800) * (63 - alpha) + 0xf800 * alpha;
-                    let blue = (bg & 31) * (63 - alpha) + 31 * alpha;
-                    let g = (bg & 0x07e0) * (63 - alpha) + 0x07e0 * alpha;
-                    pixels[i] = (((rb / 63) & 0xf800) | ((g / 63) & 0x07e0) | (blue / 63)) as u16;
-                }
-                false
-            }
-            2 => {
-                (r >= 35 && r <= 76)
-                    || (x >= 14 && y >= 14 && (x - y).abs() <= 2 && x <= 22 && y <= 22)
-            }
-            3 => {
-                d <= 9
-                    && (x == 2
-                        || x == 3
-                        || x == 4
-                        || (x >= 8 && x <= 10)
-                        || (x - 14 - y / 4).abs() <= 1)
-            }
             _ => {
-                (x >= 2 + d && x <= 23 && d <= 8 && (d >= 7 || x >= 22 || x <= 3 + d))
-                    || (d <= 4 && ((x - 15).abs() - d).abs() <= 1)
+                (x >= 2 && x <= 3 && y >= 4 && y <= 19)
+                    || (x >= 6 && x <= 21 && y >= 10 && y <= 13 && (y == 10 || y == 13 || x >= 19))
             }
         };
         if ink {
@@ -647,22 +663,17 @@ const fn glyph(kind: u8) -> [u16; 24 * 24] {
     pixels
 }
 
-static GLYPHS: [[u8; 576]; 5] = [
-    mask(&glyph(0), false),
-    mask(&glyph(1), false),
-    mask(&glyph(2), false),
-    mask(&glyph(3), false),
-    mask(&glyph(4), false),
-];
+static GLYPHS: [[u8; 576]; 2] = [mask(&glyph(0), false), mask(&glyph(4), false)];
 fn symbol(b: &mut Batch, flush: Flush, parent: Obj, id: usize, x: i16) -> Result<(), LvError> {
+    let index = if id == 0 { 0 } else { 1 };
     icon(
         b,
         flush,
         parent,
         &Mask {
             w: 24,
-            start: if id == 0 { 0 } else { 576 },
-            alpha: &GLYPHS[id],
+            start: index * 576,
+            alpha: &GLYPHS[index],
         },
         x,
         0,
@@ -719,7 +730,7 @@ fn row_labels(b: &mut Batch, row: Obj, name: &str, detail: &str, x: i16) -> Resu
     let width = TEXT_W - i32::from(x - TEXT_X);
     let t = b.create(Class::Label, row)?;
     b.size(t, width, if detail.is_empty() { 44 } else { 40 })?;
-    b.long_mode(t, LongMode::Scroll)?;
+    b.long_mode(t, LongMode::Dot)?;
     b.text(t, name)?;
     b.align(
         t,
@@ -732,7 +743,7 @@ fn row_labels(b: &mut Batch, row: Obj, name: &str, detail: &str, x: i16) -> Resu
     if !detail.is_empty() {
         let d = b.create(Class::Label, row)?;
         b.size(d, width, 30)?;
-        b.long_mode(d, LongMode::Scroll)?;
+        b.long_mode(d, LongMode::Dot)?;
         b.style(d, Prop::TextFont, 0, F24 as i32)?;
         b.style(d, Prop::TextColor, 0, muted())?;
         b.text(d, detail)?;
@@ -743,11 +754,6 @@ fn row_labels(b: &mut Batch, row: Obj, name: &str, detail: &str, x: i16) -> Resu
     Ok(artist)
 }
 
-static PALETTE: Mask = Mask {
-    w: 28,
-    start: 2304,
-    alpha: &mask::<784>(&pixels::<784>(include_bytes!("palette.rgb565")), false),
-};
 pub fn home(b: &mut Batch, flush: Flush) -> Result<Screen, LvError> {
     room(b, flush)?;
     // Focus uses the viewport midpoint. Keep the full dial for the curved
@@ -767,7 +773,17 @@ pub fn home(b: &mut Batch, flush: Flush) -> Result<Screen, LvError> {
     symbol(b, flush, back, 0, 0)?;
     room(b, flush)?;
     let style = round_btn(b, header, BACK_SIZE, 117, -15, card_fill(), 255)?;
-    icon(b, flush, style, &PALETTE, 0, 0)?;
+    // The accent dot that marks the appearance settings (the palette bitmap was the largest asset; a native
+    // circle keeps the button without its 2.3 KiB rodata).
+    room(b, flush)?;
+    let dot = b.create(Class::Obj, style)?;
+    b.size(dot, 22, 22)?;
+    b.align(dot, Align::Center, 0, 0)?;
+    b.style(dot, Prop::Radius, 0, CIRCLE)?;
+    b.style(dot, Prop::BgColor, 0, WHITE as i32)?;
+    b.style(dot, Prop::BgOpa, 0, 255)?;
+    b.style(dot, Prop::BorderWidth, 0, 0)?;
+    b.flags(dot, &[], &[Flag::Clickable, Flag::Scrollable])?;
     let mut s = Screen {
         kind: Kind::Home,
         page,
@@ -779,37 +795,9 @@ pub fn home(b: &mut Batch, flush: Flush) -> Result<Screen, LvError> {
         ("Search", "Find a song"),
         ("Library", "Playlists and albums"),
     ];
+    // The same rows the Library lists: full-width rounded cards, name and detail at the text edge.
     for (i, (name, detail)) in entries.into_iter().enumerate() {
-        room(b, flush)?;
-        let row = stock::focus_card(b, page, ROW)?;
-        list_fill(b, row, false)?;
-        // The loader marks the row nearest the centre as checked.
-        b.style(row, Prop::BgOpa, 0, 0)?;
-        b.style(row, Prop::BgOpa, CHECKED, 255)?;
-        b.style(row, Prop::BgOpa, stock::PRESSED, 255)?;
-        let badge = b.create(Class::Obj, row)?;
-        b.size(badge, 52, 52)?;
-        b.align(badge, Align::LeftMid, 18, 0)?;
-        b.style(badge, Prop::Radius, 0, CIRCLE)?;
-        b.style(badge, Prop::BorderWidth, 0, 0)?;
-        b.style(badge, Prop::BgColor, 0, card_fill())?;
-        b.style(badge, Prop::BgOpa, 0, 255)?;
-        b.flags(badge, &[], &[Flag::Clickable, Flag::Scrollable])?;
-        icon(
-            b,
-            flush,
-            badge,
-            &Mask {
-                w: 24,
-                start: 576 * (i + 1),
-                alpha: &GLYPHS[i + 1],
-            },
-            0,
-            0,
-        )?;
-        room(b, flush)?;
-        row_labels(b, row, name, detail, 84)?;
-        s.rows[i] = row;
+        s.rows[i] = focus_row(b, flush, page, name, detail)?.0;
         s.row_count += 1;
     }
     // The stock clock is drawn above the app. Mask only its top cap,
@@ -1134,8 +1122,24 @@ pub struct Layout {
     pub source: u8,
 }
 impl Layout {
-    pub fn load(bytes: [u8; 2]) -> (Self, u8) {
-        let [tag, flags] = bytes;
+    /// Reads a saved layout. `H` is this version's (three themes); `G` and `P` are older saves, which only know
+    /// Soft Focus and Material You.
+    pub fn load(bytes: &[u8]) -> (Self, u8) {
+        let [tag, flags] = [bytes[0], bytes[1]];
+        if tag == b'H' {
+            return (
+                Self {
+                    theme: match flags & 3 {
+                        2 => 4,
+                        _ => 1,
+                    },
+                    artwork: flags & 32 != 0,
+                    app_colors: flags & 64 == 0,
+                    source: 0,
+                },
+                (flags >> 2) & 7,
+            );
+        }
         let eq = match tag {
             b'P' => (flags >> 4) & 3,
             b'G' => (flags >> 2) & 7,
@@ -1149,7 +1153,7 @@ impl Layout {
         };
         (
             Self {
-                theme: if old == 1 { 1 } else { 3 },
+                theme: 1,
                 artwork,
                 source: 0,
                 // Bit 5 was only used by legacy saves without the split artwork flag.
@@ -1159,84 +1163,91 @@ impl Layout {
         )
     }
     pub fn save(self, eq: u8) -> [u8; 2] {
+        // The theme index in bits 0-1 (0 Material You, 1 Soft Focus, 2 Disc), the preset in 2-4, artwork in 5 and
+        // the app colours in 6. An old build reads this as a legacy save: Material You, artwork on.
         [
-            b'G',
-            64 | (u8::from(!self.app_colors) << 5)
-                | (u8::from(self.artwork) << 7)
-                | self.theme
-                | ((eq & 7) << 2),
+            b'H',
+            (match self.theme {
+                4 => 2,
+                _ => 1,
+            }) | ((eq & 7) << 2)
+                | (u8::from(self.artwork) << 5)
+                | (u8::from(!self.app_colors) << 6),
         ]
     }
     pub fn request(self) -> u8 {
-        if self.artwork {
-            1
-        } else if self.theme == 1 {
-            2
-        } else {
-            0
-        }
+        // Every theme wants the artwork rows: Soft and Disc both build their band gradient from them (Soft draws
+        // the sharp strips only when the artwork toggle is on).
+        1
     }
 }
 
-pub const THEMES: [u8; 2] = [3, 1];
+pub const THEMES: [u8; 2] = [1, 4];
 
-fn toggle_row(
+/// One row of the settings list: a card the width of the page, a label on the left and an optional value on the right.
+/// The rows stack in the scrolling column, so nothing here is positioned by hand.
+fn setting_row(
     b: &mut Batch,
-    parent: Obj,
-    name: &str,
-    y: i16,
-    width: i32,
-    on: bool,
+    page: Obj,
+    label: &str,
+    value: &str,
+    filled: bool,
 ) -> Result<Obj, LvError> {
-    let row = round_btn(b, parent, 58, 0, y, card_fill(), 255)?;
-    b.size(row, width, 58)?;
-    let label = centred(b, row, 0, width - 130, 34, name, foreground(), Some(F24))?;
-    b.style(label, Prop::TextAlign, 0, 0)?;
-    b.align(label, Align::LeftMid, 28, 6)?;
-    let track = b.create(Class::Obj, row)?;
-    b.size(track, 66, 36)?;
-    b.align(track, Align::RightMid, -19, 0)?;
-    let knob = b.create(Class::Obj, track)?;
-    b.size(knob, 28, 28)?;
-    b.align(knob, Align::Center, if on { 15 } else { -15 }, 0)?;
-    for (o, c) in [
-        (
-            track,
-            if on {
-                highlight()
-            } else {
-                mix(card_fill() as u16, foreground() as u16, 8) as i32
-            },
-        ),
-        (knob, if on { on_highlight() } else { foreground() }),
-    ] {
-        b.style(o, Prop::Radius, 0, CIRCLE)?;
-        b.style(o, Prop::BorderWidth, 0, 0)?;
-        b.style(o, Prop::BgColor, 0, c)?;
-        b.style(o, Prop::BgOpa, 0, 255)?;
-        b.flags(o, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    let row = b.create(Class::Btn, page)?;
+    b.size(row, ROW_W, 68)?;
+    b.style(row, Prop::Radius, 0, 26)?;
+    b.style(row, Prop::BorderWidth, 0, 0)?;
+    b.style(row, Prop::BgColor, 0, if filled { highlight() } else { card_fill() })?;
+    b.style(row, Prop::BgOpa, 0, 255)?;
+    b.style(row, Prop::BgColor, stock::PRESSED, foreground())?;
+    b.style(row, Prop::BgOpa, stock::PRESSED, 40)?;
+    b.events(row, &[Ev::Clicked])?;
+    let ink = if filled { on_highlight() } else { foreground() };
+    let l = b.create(Class::Label, row)?;
+    b.size(l, ROW_W - 150, 34)?;
+    b.text(l, label)?;
+    b.style(l, Prop::TextFont, 0, F24 as i32)?;
+    b.style(l, Prop::TextColor, 0, ink)?;
+    b.style(l, Prop::TextAlign, 0, 0)?;
+    b.align(l, Align::LeftMid, 26, 0)?;
+    b.flags(l, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    if !value.is_empty() {
+        let v = b.create(Class::Label, row)?;
+        b.size(v, 120, 34)?;
+        b.text(v, value)?;
+        b.style(v, Prop::TextFont, 0, F24 as i32)?;
+        b.style(v, Prop::TextColor, 0, ink)?;
+        b.style(v, Prop::TextAlign, 0, 3)?;
+        b.align(v, Align::RightMid, -26, 0)?;
+        b.flags(v, &[], &[Flag::Clickable, Flag::Scrollable])?;
     }
     Ok(row)
 }
 
+/// A section heading in the settings list: a quiet label the rows below it belong to.
+fn section_head(b: &mut Batch, page: Obj, text: &str) -> Result<(), LvError> {
+    let l = b.create(Class::Label, page)?;
+    b.size(l, ROW_W, 30)?;
+    b.text(l, text)?;
+    b.style(l, Prop::TextFont, 0, F24 as i32)?;
+    b.style(l, Prop::TextColor, 0, muted())?;
+    b.style(l, Prop::TextAlign, 0, 0)?;
+    b.style(l, Prop::PadLeft, 0, 12)?;
+    b.flags(l, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    Ok(())
+}
+
+/// The settings page: a scrolling list (the stock page, so the crown and a drag scroll it), in sections: the player
+/// styles, then appearance (artwork, colours and the colour source). Rows are thick cards with a gap between them.
 pub fn style_page(b: &mut Batch, flush: Flush, layout: Layout) -> Result<Screen, LvError> {
     room(b, flush)?;
-    let page = page_black(b, ROOT)?;
+    let page = list_page(b)?;
     let mut s = Screen {
         kind: Kind::Style,
         page,
         ..EMPTY
     };
-    s.title = centred(b, page, -143, 186, 46, "Theme", highlight(), Some(F36))?;
-    centred(b, page, -113, 230, 32, "App", muted(), Some(F24))?;
-    room(b, flush)?;
-    s.rows[3] = toggle_row(b, page, "Material You", -69, 336, layout.app_colors)?;
-    room(b, flush)?;
-    let source = round_btn(b, page, 58, 0, -5, card_fill(), 255)?;
-    b.size(source, 336, 58)?;
-    let label = centred(b, source, 6, 110, 34, "Color", foreground(), Some(F24))?;
-    b.style(label, Prop::TextAlign, 0, 0)?;
-    b.align(label, Align::LeftMid, 28, 6)?;
+    s.title = heading(b, flush, page, "Settings")?;
     const SOURCES: [&str; SWATCHES.len() + 1] = [
         "Metrolist",
         "Coral",
@@ -1251,52 +1262,22 @@ pub fn style_page(b: &mut Batch, flush: Flush, layout: Layout) -> Result<Screen,
         "Nothing Red",
         "White",
     ];
-    let value = centred(
-        b,
-        source,
-        6,
-        158,
-        34,
-        SOURCES[usize::from(valid_source(layout.source))],
-        highlight(),
-        Some(F24),
-    )?;
-    b.style(value, Prop::TextAlign, 0, 3)?;
-    b.align(value, Align::RightMid, -23, 6)?;
-    s.rows[4] = source;
-    room(b, flush)?;
-    centred(b, page, 48, 230, 32, "Player", muted(), Some(F24))?;
-    for (i, name) in ["Material You", "Soft Focus"].iter().enumerate() {
+    // Player section: the three styles.
+    section_head(b, page, "Player")?;
+    for (i, name) in ["Soft Focus", "Disc"].iter().enumerate() {
         room(b, flush)?;
         let selected = layout.theme == THEMES[i];
-        let row = round_btn(
-            b,
-            page,
-            58,
-            [-91, 91][i],
-            91,
-            if selected { highlight() } else { card_fill() },
-            255,
-        )?;
-        b.size(row, 176, 58)?;
-        centred(
-            b,
-            row,
-            6,
-            170,
-            34,
-            name,
-            if selected {
-                on_highlight()
-            } else {
-                foreground()
-            },
-            Some(F24),
-        )?;
-        s.rows[i] = row;
+        s.rows[i] = setting_row(b, page, name, if selected { "Using" } else { "" }, selected)?;
     }
+    // Appearance section: artwork, the Material You colours, and the colour source.
     room(b, flush)?;
-    s.rows[2] = toggle_row(b, page, "Artwork", 155, 252, layout.artwork)?;
+    section_head(b, page, "Appearance")?;
+    room(b, flush)?;
+    s.rows[2] = setting_row(b, page, "Artwork", if layout.artwork { "On" } else { "Off" }, false)?;
+    room(b, flush)?;
+    s.rows[3] = setting_row(b, page, "Material You colors", if layout.app_colors { "On" } else { "Off" }, false)?;
+    room(b, flush)?;
+    s.rows[4] = setting_row(b, page, "Color", SOURCES[usize::from(valid_source(layout.source))], false)?;
     s.row_count = 5;
     s.back_btn = back_button(b, flush)?;
     Ok(s)
@@ -1487,12 +1468,32 @@ pub fn track_seed(m: &Model) -> u16 {
         })
 }
 
-pub fn theme_seed(m: &Model, mode: u8) -> u16 {
-    if mode == 3 {
-        m.now.colour
-    } else {
-        track_seed(m)
+pub fn theme_seed(m: &Model, _mode: u8) -> u16 {
+    track_seed(m)
+}
+
+/// The gradient's stops per axis: fine enough that the bands track the artwork's colour field, not just its
+/// two dominant tones.
+const STOPS: usize = 20;
+
+/// The average colour of a band of artwork rows (for the vertical strips) or columns (for the horizontal ones).
+/// Every second pixel is read: the average of 34 samples per line is plenty for a band the loader smooths anyway.
+fn axis_avg(px: &Artwork, at: usize, len: usize, rows: bool) -> u16 {
+    let mut r = 0u32;
+    let mut g = 0u32;
+    let mut b = 0u32;
+    let mut n = 0u32;
+    for d in 0..len {
+        let t = (at + d).clamp(2, 65);
+        for e in (0..68).step_by(2) {
+            let v = px[if rows { t * 68 + e } else { e * 68 + t }] as u32;
+            r += v >> 11;
+            g += (v >> 5) & 63;
+            b += v & 31;
+        }
+        n += 34;
     }
+    (((r / n) << 11) | ((g / n) << 5) | (b / n)) as u16
 }
 
 pub fn background(
@@ -1515,24 +1516,17 @@ pub fn background(
         ];
         PALETTES[((seed ^ s.palette_seed) & 3) as usize]
     };
-    if s.mode == 3 {
-        return Ok(());
-    }
-    // Project the cover onto each axis, smoothing neighbouring samples.
-    // The compositor combines the two ramps without a 424 KiB framebuffer.
+    // Project the artwork onto each axis: each stop is the average of a few rows (vertical bands) or columns
+    // (horizontal ones). The compositor combines the two ramps without a 424 KiB framebuffer.
     for axis in 0..2 {
-        let mut stops = [0u16; 8];
-        for k in 0..8 {
-            stops[k] = if let Some(px) = art.filter(|_| s.mode == 1) {
-                let mut sum = 0u32;
-                for j in 0..8 {
-                    let c = sample(px, if axis == 0 { k * 8 + j } else { j * 8 + k });
-                    sum += spread(c);
-                }
-                compact(sum >> 3)
+        let mut stops = [0u16; STOPS];
+        for (k, stop) in stops.iter_mut().enumerate() {
+            *stop = if let Some(px) = art {
+                let at = 2 + k * 64 / (STOPS - 1);
+                axis_avg(px, at, 64 / (STOPS - 1) + 1, axis == 0)
             } else {
                 let order = if axis == 0 { [0, 1, 3] } else { [2, 0, 1] };
-                let n = k * 2;
+                let n = k * 14 / (STOPS - 1);
                 mix(
                     palette[order[n / 7]],
                     palette[order[(n / 7 + 1).min(2)]],
@@ -1541,12 +1535,12 @@ pub fn background(
             };
         }
         let old = stops;
-        for k in 1..7 {
+        for k in 1..STOPS - 1 {
             stops[k] = mix(old[k], mix(old[k - 1], old[k + 1], 16), 16);
         }
         for i in 0..40 {
             room(b, flush)?;
-            let n = (i * 7 * 32 / 39).min(223);
+            let n = (i as usize * (STOPS - 1) * 32 / 39).min((STOPS - 1) * 32 - 1);
             let c = mix(stops[n / 32], stops[n / 32 + 1], (n % 32) as u32);
             let tint = mix(0, c, if s.mode == 1 { 15 } else { 14 });
             b.style(s.bands[axis * 40 + i], Prop::BgColor, 0, tint as i32)?;
@@ -1608,6 +1602,70 @@ pub fn set_art(
     show_track(b, s, title)
 }
 
+/// The seek overlay: a big ring around the face with the position and the two times on it. Built hidden on every
+/// player; the radial drag reveals it and [App's touch handlers](../main.rs) update it live.
+fn seek_overlay(b: &mut Batch, flush: Flush, parent: Obj) -> Result<(Obj, Obj, Obj), LvError> {
+    room(b, flush)?;
+    let ring = b.create(Class::Arc, parent)?;
+    b.size(ring, 396, 396)?;
+    b.align(ring, Align::Center, 0, 0)?;
+    b.angles(ring, 0, 360, 270)?;
+    b.value(ring, 0, false)?;
+    for (part, colour) in [(0, mix(0, 0xFFFF, 6)), (stock::INDICATOR, 0xFFFF)] {
+        b.style(ring, Prop::ArcColor, part, colour as i32)?;
+        b.style(ring, Prop::ArcOpa, part, 255)?;
+        b.style(ring, Prop::ArcWidth, part, 14)?;
+        b.style(ring, Prop::ArcRounded, part, 1)?;
+    }
+    b.style(ring, Prop::BgOpa, stock::KNOB, 0)?;
+    b.flags(ring, &[Flag::Hidden], &[])?;
+    room(b, flush)?;
+    let time = b.create(Class::Label, parent)?;
+    b.size(time, 300, 64)?;
+    b.style(time, Prop::TextFont, 0, F48 as i32)?;
+    b.style(time, Prop::TextColor, 0, WHITE)?;
+    b.style(time, Prop::TextAlign, 0, 2)?;
+    b.text(time, "")?;
+    b.align(time, Align::Center, 0, -26)?;
+    b.flags(time, &[Flag::Hidden], &[])?;
+    room(b, flush)?;
+    let total = b.create(Class::Label, parent)?;
+    b.size(total, 240, 34)?;
+    b.style(total, Prop::TextFont, 0, F24 as i32)?;
+    b.style(total, Prop::TextColor, 0, muted())?;
+    b.style(total, Prop::TextAlign, 0, 2)?;
+    b.text(total, "")?;
+    b.align(total, Align::Center, 0, 44)?;
+    b.flags(total, &[Flag::Hidden], &[])?;
+    Ok((ring, time, total))
+}
+
+/// Reveals the seek overlay with the position (`0..=100`) and the two times.
+pub fn seek_show(b: &mut Batch, s: &Screen, pos: u8, seconds: u32, total: u32) -> Result<(), LvError> {
+    if s.seek_ring == ROOT {
+        return Ok(());
+    }
+    let mut buf = [0; 7];
+    b.value(s.seek_ring, pos as i32, false)?;
+    b.text(s.seek_time, time_text(seconds, &mut buf))?;
+    b.text(s.seek_total, time_text(total, &mut buf))?;
+    b.flags(s.seek_ring, &[], &[Flag::Hidden])?;
+    b.flags(s.seek_time, &[], &[Flag::Hidden])?;
+    b.flags(s.seek_total, &[], &[Flag::Hidden])?;
+    Ok(())
+}
+
+/// Hides the seek overlay again.
+pub fn seek_hide(b: &mut Batch, s: &Screen) -> Result<(), LvError> {
+    if s.seek_ring == ROOT {
+        return Ok(());
+    }
+    b.flags(s.seek_ring, &[Flag::Hidden], &[])?;
+    b.flags(s.seek_time, &[Flag::Hidden], &[])?;
+    b.flags(s.seek_total, &[Flag::Hidden], &[])?;
+    Ok(())
+}
+
 pub fn controller(
     b: &mut Batch,
     flush: Flush,
@@ -1616,6 +1674,22 @@ pub fn controller(
     cover: Cover,
     palette_seed: u16,
     roles: [u16; 5],
+    art: Option<&'static Artwork>,
+) -> Result<Screen, LvError> {
+    if layout.theme == 4 {
+        return disc_player(b, flush, m, layout, cover, palette_seed, roles, art, &mut ROOT);
+    }
+    controller_inner(b, flush, m, layout, cover, palette_seed, roles, art)
+}
+
+fn controller_inner(
+    b: &mut Batch,
+    flush: Flush,
+    m: &Model,
+    layout: Layout,
+    cover: Cover,
+    palette_seed: u16,
+    _roles: [u16; 5],
     art: Option<&'static Artwork>,
 ) -> Result<Screen, LvError> {
     room(b, flush)?;
@@ -1630,7 +1704,7 @@ pub fn controller(
     s.page = body;
     b.flags(body, &[Flag::Hidden], &[])?;
     {
-        let count = if layout.theme == 3 { 0 } else { 80 };
+        let count = 80;
         for (i, band) in s.bands.iter_mut().take(count).enumerate() {
             room(b, flush)?;
             *band = b.create(Class::Obj, body)?;
@@ -1652,14 +1726,9 @@ pub fn controller(
 
         flush(b)?;
     }
-    let themed = layout.theme == 3 && roles != [0; 5];
-    let [surface, play_ink, side, side_ink, text] = if themed {
-        roles.map(i32::from)
-    } else {
-        [0, 0, WHITE, WHITE, WHITE]
-    };
-    let primary = if themed { highlight() } else { WHITE };
-    let buttons = (side, side_ink, themed);
+    let [surface, play_ink, side, side_ink, text] = [0, 0, WHITE, WHITE, WHITE];
+    let primary = WHITE;
+    let buttons = (side, side_ink, false);
     b.style(body, Prop::BgColor, 0, surface)?;
     let lift = 6;
     // One line each: the title centred when it fits and a marquee when it does not, never wrapped (a second line would
@@ -1753,7 +1822,7 @@ pub fn controller(
     b.style(s.play, Prop::BgOpa, stock::PRESSED, 255)?;
     // Both bars share one visibility flag. No second bitmap in the app image.
     s.pause_icon = b.create(Class::Obj, s.play)?;
-    b.size(s.pause_icon, 60, 64)?;
+    b.size(s.pause_icon, 64, 72)?;
     b.align(s.pause_icon, Align::Center, 0, 0)?;
     for p in [
         Prop::BorderWidth,
@@ -1781,6 +1850,10 @@ pub fn controller(
     s.play_icon = play_image(b, s.play, primary, play_ink)?;
 
     background(b, flush, &s, art, cover, theme_seed(m, layout.theme))?;
+    let (sri, sti, sto) = seek_overlay(b, flush, body)?;
+    s.seek_ring = sri;
+    s.seek_time = sti;
+    s.seek_total = sto;
     flush(b)?;
     b.knob(body)?;
     show_now(b, flush, &s, m, false)?;
@@ -2256,16 +2329,28 @@ pub fn timeline(b: &mut Batch, s: &Screen, pos: u8, duration: u16) -> Result<(),
     if s.rail != ROOT {
         b.value(s.rail, pos as i32, false)?;
     }
+    // A player without time labels (Disc has none: the ring is the only time cue) must not write to ROOT: a record
+    // on handle 0 is refused, and the refusal fails the whole batch that also reveals the page.
     if duration == 0 {
-        b.text(s.total, "")?;
-        return percentage(b, s.elapsed, pos, false);
+        if s.total != ROOT {
+            b.text(s.total, "")?;
+        }
+        if s.elapsed != ROOT {
+            percentage(b, s.elapsed, pos, false)?;
+        }
+        return Ok(());
     }
     let mut buf = [0; 7];
-    b.text(
-        s.elapsed,
-        time_text(duration as u32 * pos as u32 / 100, &mut buf),
-    )?;
-    b.text(s.total, time_text(duration as u32, &mut buf))
+    if s.elapsed != ROOT {
+        b.text(
+            s.elapsed,
+            time_text(duration as u32 * pos as u32 / 100, &mut buf),
+        )?;
+    }
+    if s.total != ROOT {
+        b.text(s.total, time_text(duration as u32, &mut buf))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -2471,6 +2556,9 @@ pub fn show_now(
     if s.progress != ROOT {
         b.value(s.progress, m.now.pos.min(100) as i32, false)?;
     }
+    if s.ring != ROOT {
+        b.value(s.ring, m.now.pos.min(100) as i32, false)?;
+    }
     show_state(b, s, m.now.playing)
 }
 
@@ -2544,7 +2632,13 @@ mod tests {
                 return Ok(());
             }
             // slots 0 (system), 1 (F24) and 2 (F36) are open
-            assert_eq!(lvcmd::validate(b.bytes(), &self.t, 0b0111), Ok(()));
+            if let Err(code) = lvcmd::validate(b.bytes(), &self.t, 0b1111) {
+                let mut dump = String::new();
+                for (i, r) in lvcmd::records(b.bytes()).enumerate() {
+                    dump.push_str(&format!("REC{i} {:?}\n", r));
+                }
+                panic!("validate refused with {code:?}:\n{dump}");
+            }
             for r in lvcmd::records(b.bytes()) {
                 lvcmd::apply(&mut self.t, &r.unwrap());
             }
@@ -2704,38 +2798,31 @@ mod tests {
 
         for eq in 0..8 {
             let layout = Layout {
-                theme: 3,
+                theme: 1,
                 artwork: false,
                 app_colors: true,
                 source: 0,
             };
-            let (saved, preset) = Layout::load(layout.save(eq));
-            assert_eq!((saved.theme, preset), (3, eq));
+            let (saved, preset) = Layout::load(&layout.save(eq));
+            assert_eq!((saved.theme, preset), (1, eq));
         }
     }
 
     #[test]
     fn previous_styles_preserve_eq_and_cover_preference() {
         for old in [0, 1, 2, 3, 32] {
-            let (layout, eq) = Layout::load([b'G', old | (5 << 2)]);
+            let (layout, eq) = Layout::load(&[b'G', old | (5 << 2)]);
             assert_eq!(eq, 5);
             assert_eq!(layout.artwork, old == 0 || old == 32);
-            assert_eq!(layout.theme, if old == 1 { 1 } else { 3 });
-            assert_eq!(
-                layout.request(),
-                match old {
-                    0 | 32 => 1,
-                    1 => 2,
-                    _ => 0,
-                }
-            );
+            assert_eq!(layout.theme, 1);
+            assert_eq!(layout.request(), 1);
         }
     }
 
     #[test]
     fn app_colors_are_independent_of_player_and_legacy_settings() {
         for flags in [0, 1, 2, 3, 32, 64, 128 | 64 | 1] {
-            assert!(Layout::load([b'G', flags]).0.app_colors);
+            assert!(Layout::load(&[b'G', flags]).0.app_colors);
         }
         for app_colors in [false, true] {
             for theme in THEMES {
@@ -2746,7 +2833,7 @@ mod tests {
                         app_colors,
                         source: 0,
                     };
-                    let (loaded, eq) = Layout::load(layout.save(7));
+                    let (loaded, eq) = Layout::load(&layout.save(7));
                     assert_eq!(
                         (loaded.app_colors, loaded.theme, loaded.artwork, eq),
                         (app_colors, theme, artwork, 7)
@@ -2757,17 +2844,82 @@ mod tests {
     }
 
     #[test]
+    fn disc_player_records_are_valid() {
+        static PX: Artwork = [0xdefb; 68 * 68];
+        let mut b = Batch::with_buf(Box::leak(Box::new([0; BUF])));
+        fonts(&mut b).unwrap();
+        let mut t = Table::new();
+        for r in lvcmd::records(b.bytes()) {
+            lvcmd::apply(&mut t, &r.unwrap());
+        }
+        b.clear();
+        let m = model();
+        let layout = Layout { theme: 4, artwork: true, app_colors: true, source: 0 };
+        let mut partial = ROOT;
+        let s = disc_player(
+            &mut b,
+            &mut |b| {
+                if b.bytes().is_empty() {
+                    return Ok(());
+                }
+                let mut fonts = 0b1111;
+                for (i, r) in lvcmd::records(b.bytes()).enumerate() {
+                    let r = r.unwrap();
+                    if let Err(e) = lvcmd::check(&t, &mut fonts, &r) {
+                        panic!("record {i} refused ({e:?}): {r:?}");
+                    }
+                    lvcmd::apply(&mut t, &r);
+                }
+                b.clear();
+                Ok(())
+            },
+            &m,
+            layout,
+            [0; 4],
+            0,
+            [0; 5],
+            Some(&PX),
+            &mut partial,
+        )
+        .unwrap();
+        assert_ne!(s.rail, ROOT);
+    }
+
+    #[test]
+    fn disc_after_soft_player() {
+        static PX: Artwork = [0xdefb; 68 * 68];
+        with_loader(|b, l| {
+            let m = model();
+            let soft = Layout { theme: 1, artwork: true, app_colors: true, source: 0 };
+            let s = controller(b, &mut |b| l.flush(b), &m, soft, [0; 4], 0, [0; 5], Some(&PX)).unwrap();
+            l.flush(b).unwrap();
+            leave(b, &s).unwrap();
+            l.flush(b).unwrap();
+            let disc = Layout { theme: 4, artwork: true, app_colors: true, source: 0 };
+            let s2 = controller(b, &mut |b| l.flush(b), &m, disc, [0; 4], 0, [0; 5], Some(&PX)).unwrap();
+            l.flush(b).unwrap();
+            assert_ne!(s2.rail, ROOT);
+            // The player's refresh writes the timeline: with no time labels it must not emit a record on ROOT.
+            timeline(b, &s2, 33, 200).unwrap();
+            timeline(b, &s2, 33, 0).unwrap();
+            l.flush(b).unwrap();
+            leave(b, &s2).unwrap();
+            l.flush(b).unwrap();
+        });
+    }
+
+    #[test]
     fn every_layout_roundtrips_and_fits() {
         static PX: Artwork = [0xdefb; 68 * 68];
-        for n in 0..4 {
+        for n in 0..6 {
             let layout = Layout {
                 theme: THEMES[n % 2],
-                artwork: n >= 2,
+                artwork: n >= 3,
                 app_colors: n % 2 == 0,
                 source: 0,
             };
             let bytes = layout.save(4);
-            let (saved, eq) = Layout::load(bytes);
+            let (saved, eq) = Layout::load(&bytes);
             assert_eq!(saved.save(eq), bytes);
             with_loader(|b, l| {
                 let m = model();
@@ -2785,6 +2937,10 @@ mod tests {
                 l.flush(b).unwrap();
                 assert_ne!(s.rail, ROOT);
                 assert_ne!(s.vol, ROOT);
+                timeline(b, &s, 33, 200).unwrap();
+                timeline(b, &s, 33, 0).unwrap();
+                l.flush(b).unwrap();
+                std::println!("theme {} artwork {}: {} live objects at most", layout.theme, layout.artwork, l.live_max);
                 background(b, &mut |b| l.flush(b), &s, None, [0; 4], 0).unwrap();
                 l.flush(b).unwrap();
                 leave(b, &s).unwrap();
@@ -2847,10 +3003,10 @@ mod tests {
                         equalizer(b, &mut |b| l.flush(b), 4, [0, 9, 18, 8, 9]).unwrap()
                     }
                     Kind::Colors => {
-                        colors_page(b, &mut |b| l.flush(b), Layout::load(*b"O1").0).unwrap()
+                        colors_page(b, &mut |b| l.flush(b), Layout::load(&*b"O1").0).unwrap()
                     }
                     Kind::Style => {
-                        style_page(b, &mut |b| l.flush(b), Layout::load(*b"O1").0).unwrap()
+                        style_page(b, &mut |b| l.flush(b), Layout::load(&*b"O1").0).unwrap()
                     }
                     Kind::Home => home(b, &mut |b| l.flush(b)).unwrap(),
                     Kind::Browse => browse(b, &mut |b| l.flush(b), &m).unwrap(),
@@ -2859,7 +3015,7 @@ mod tests {
                         b,
                         &mut |b| l.flush(b),
                         &m,
-                        Layout::load(*b"O1").0,
+                        Layout::load(&*b"O1").0,
                         [0; 4],
                         0,
                         [0; 5],
@@ -2912,7 +3068,7 @@ mod tests {
             &mut b,
             &mut flush,
             &m,
-            Layout::load(*b"L1").0,
+            Layout::load(&*b"L1").0,
             [0; 4],
             0,
             [0; 5],
@@ -3022,4 +3178,264 @@ mod tests {
         assert_eq!(clock_text(7, 5, &mut buf), "07:05");
         assert_eq!(clock_text(23, 59, &mut buf), "23:59");
     }
+}
+
+// ---- The Disc player ------------------------------------------------------------------------------------------
+// The reference's layout: the title and artist at the top, the progress ring around the play button, the skips beside
+// it and two pills below. Its own constants and glyphs, so the two players above stay exactly as they are. Every
+// control is solid, in the chosen colour (or the song's) at different saturations - no translucent plates.
+
+/// The base colour of the player: the song's artwork colour when there is one, the app's accent otherwise.
+fn disc_base(m: &Model, cover: Cover, primary: i32) -> u16 {
+    if m.now.colour != 0 {
+        m.now.colour
+    } else if cover != [0; 4] {
+        cover[1]
+    } else {
+        primary as u16
+    }
+}
+
+/// Re-colours the Disc player's controls for the track now playing: the same fills the build used, from the
+/// current song's colour. The app calls it whenever the track or the cover colours change.
+pub fn disc_tint(b: &mut Batch, s: &Screen, m: &Model, cover: Cover) -> Result<(), LvError> {
+    if s.mode != 4 || s.play == ROOT {
+        return Ok(());
+    }
+    let primary = if s.primary != 0 { s.primary } else { highlight() };
+    let base = disc_base(m, cover, primary);
+    for (o, c) in [
+        (s.prev, mix(base, 0xFFFF, 16)),
+        (s.next, mix(base, 0xFFFF, 16)),
+        (s.play, mix(base, 0xFFFF, 20)),
+        (s.out_btn, mix(base, 0, 16)),
+        (s.queue_btn, mix(base, 0, 16)),
+    ] {
+        if o != ROOT {
+            b.style(o, Prop::BgColor, 0, c as i32)?;
+        }
+    }
+    if s.ring != ROOT {
+        b.style(s.ring, Prop::ArcColor, stock::INDICATOR, mix(base, 0xFFFF, 12) as i32)?;
+    }
+    if s.ring_track != ROOT {
+        b.style(s.ring_track, Prop::ArcColor, 0, mix(base, 0, 14) as i32)?;
+    }
+    Ok(())
+}
+
+/// A round, solid button: `fill` at full opacity, pressing it a lighter touch.
+fn disc_btn(b: &mut Batch, parent: Obj, size: i32, x: i16, y: i16, fill: i32) -> Result<Obj, LvError> {
+    let btn = round_btn(b, parent, size, x, y, fill, 255)?;
+    b.style(btn, Prop::BgColor, stock::PRESSED, WHITE as i32)?;
+    b.style(btn, Prop::BgOpa, stock::PRESSED, 60)?;
+    Ok(btn)
+}
+
+/// One small solid glyph piece on `parent`.
+fn disc_stroke(b: &mut Batch, flush: Flush, parent: Obj, x: i16, y: i16, w: i32, h: i32, r: i32, ink: i32) -> Result<(), LvError> {
+    room(b, flush)?;
+    let o = b.create(Class::Obj, parent)?;
+    b.size(o, w, h)?;
+    b.align(o, Align::Center, x, y)?;
+    b.style(o, Prop::BorderWidth, 0, 0)?;
+    b.style(o, Prop::Radius, 0, r)?;
+    b.style(o, Prop::BgColor, 0, ink)?;
+    b.style(o, Prop::BgOpa, 0, 255)?;
+    b.flags(o, &[], &[Flag::Clickable, Flag::Scrollable])
+}
+
+/// A headphones glyph: the band and its two ear cups.
+fn disc_icon(b: &mut Batch, flush: Flush, parent: Obj, bm: &Bitmap, at: usize, x: i16, y: i16, bg: u16, fg: u16) -> Result<Obj, LvError> {
+    room(b, flush)?;
+    let img = b.image(parent)?;
+    let n = bm.w as usize * bm.h as usize;
+    let px = image_area(at, n);
+    for (dst, src) in px.iter_mut().zip(bm.px.iter()) {
+        let a = ((src >> 5) & 63) as u32;
+        *dst = mix(bg, fg, a * 32 / 63 );
+    }
+    b.set_image(img, px, bm.w, bm.h)?;
+    b.align(img, Align::Center, x, y)?;
+    b.flags(img, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    Ok(img)
+}
+
+/// The queue glyph (Material `queue_music`): three lines and a note, drawn natively.
+fn disc_queue(b: &mut Batch, flush: Flush, parent: Obj, ink: i32) -> Result<(), LvError> {
+    disc_stroke(b, flush, parent, -3, -6, 12, 2, 1, ink)?;
+    disc_stroke(b, flush, parent, -3, -1, 12, 2, 1, ink)?;
+    disc_stroke(b, flush, parent, -5, 4, 7, 2, 1, ink)?;
+    disc_stroke(b, flush, parent, 6, 0, 2, 9, 1, ink)?;
+    disc_stroke(b, flush, parent, 4, 6, 7, 7, CIRCLE, ink)?;
+    disc_stroke(b, flush, parent, 8, -5, 4, 2, 1, ink)?;
+    Ok(())
+}
+
+/// The Disc player: the reference's layout. It fills the same [Screen] fields as [`controller`], so the tap
+/// handlers, [`show_now`], [`timeline`] and [`background`] work on it unchanged.
+fn disc_player(
+    b: &mut Batch,
+    flush: Flush,
+    m: &Model,
+    layout: Layout,
+    cover: Cover,
+    palette_seed: u16,
+    roles: [u16; 5],
+    art: Option<&'static Artwork>,
+    partial: &mut Obj,
+) -> Result<Screen, LvError> {
+    room(b, flush)?;
+    let mut s = Screen {
+        kind: Kind::Controller,
+        palette_seed,
+        mode: layout.theme,
+        show_art: false,
+        .. EMPTY
+    };
+    let body = page_black(b, ROOT)?;
+    *partial = body;
+    s.page = body;
+    b.flags(body, &[Flag::Hidden], &[])?;
+    // The same band backdrop as Soft Focus: the cover's gradient across the face.
+    for (i, band) in s.bands.iter_mut().take(80).enumerate() {
+        room(b, flush)?;
+        *band = b.create(Class::Obj, body)?;
+        b.style(*band, Prop::BorderWidth, 0, 0)?;
+        let k = (i % 40) as i32;
+        let start = k * 466 / 40;
+        let len = (k + 1) * 466 / 40 - start;
+        let (w, h, x, y) = if i < 40 {
+            (470, len, -2, start)
+        } else {
+            (len, 470, start, -2)
+        };
+        b.size(*band, w, h)?;
+        b.align(*band, Align::TopLeft, x as i16, y as i16)?;
+        b.style(*band, Prop::Radius, 0, 2)?;
+        b.style(*band, Prop::BgOpa, 0, if i < 40 { 255 } else { 104 })?;
+        b.flags(*band, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    }
+    flush(b)?;
+    let themed = roles != [0; 5];
+    let [surface, _play_ink, _side, _side_ink, text] = if themed {
+        roles.map(i32::from)
+    } else {
+        [0, 0, WHITE, WHITE, WHITE]
+    };
+    let primary = if themed { highlight() } else { WHITE };
+    s.primary = primary;
+    let base = disc_base(m, cover, primary);
+    b.style(body, Prop::BgColor, 0, surface)?;
+    // The title and the artist at the top, under the loader's status bar.
+    s.title = centred(b, body, D_TITLE_Y, s.title_width, TITLE_H, m.now.title(), text, Some(F36))?;
+    (s.title_window, s.title_roll) =
+        scroller(b, body, D_TITLE_Y, s.title_width, TITLE_H, m.now.title(), text, F36)?;
+    s.artist = centred(b, body, D_ARTIST_Y, s.title_width, ARTIST_H, m.now.artist(), text, Some(F24))?;
+    b.style(s.artist, Prop::TextOpa, 0, 255)?;
+    b.long_mode(s.artist, LongMode::Scroll)?;
+    flush(b)?;
+    set_art(b, &mut s, art, m.now.title())?;
+
+    room(b, flush)?;
+    // The radial progress ring around the play button: a native Arc with a gap to the disc.
+    // Two concentric arcs: the loader anchors an arc at its outer edge, so the uncompleted track gets its own,
+    // slightly smaller circle. That keeps the two bands on one centreline; the played part is the clickable one.
+    let track = b.create(Class::Arc, body)?;
+    b.size(track, D_RING - 4, D_RING - 4)?;
+    b.align(track, Align::Center, 0, D_DISC_Y)?;
+    b.angles(track, 0, 360, 270)?;
+    b.value(track, 100, false)?;
+    b.style(track, Prop::ArcColor, 0, mix(base, 0, 14) as i32)?;
+    b.style(track, Prop::ArcOpa, 0, 255)?;
+    b.style(track, Prop::ArcWidth, 0, 2 * D_RING_W)?;
+    b.style(track, Prop::ArcRounded, 0, 1)?;
+    // The track arc's own indicator (value 100) must not paint over the track.
+    b.style(track, Prop::ArcOpa, stock::INDICATOR, 0)?;
+    b.flags(track, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    s.ring_track = track;
+    let ring = b.create(Class::Arc, body)?;
+    b.size(ring, D_RING, D_RING)?;
+    b.align(ring, Align::Center, 0, D_DISC_Y)?;
+    b.angles(ring, 0, 360, 270)?;
+    b.value(ring, m.now.pos.min(100) as i32, false)?;
+    // The played part; the arc's own background ring stays invisible.
+    b.style(ring, Prop::ArcOpa, 0, 0)?;
+    b.style(ring, Prop::ArcColor, stock::INDICATOR, mix(base, 0xFFFF, 12) as i32)?;
+    b.style(ring, Prop::ArcOpa, stock::INDICATOR, 255)?;
+    b.style(ring, Prop::ArcWidth, stock::INDICATOR, 3 * D_RING_W)?;
+    b.style(ring, Prop::ArcRounded, stock::INDICATOR, 1)?;
+    b.style(ring, Prop::BgOpa, stock::KNOB, 0)?;
+    b.flags(ring, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    b.events(ring, &[Ev::Pressed, Ev::ValueChanged, Ev::Released])?;
+    s.rail = ring;
+    s.ring = ring;
+    s.progress = ring;
+
+    // The skips: solid discs in the base colour, dark glyphs, far enough from the play button to read as their own.
+    let side_fill = mix(base, 0xFFFF, 16) as i32;
+    let ink = 0;
+    s.prev = disc_btn(b, body, 104, -D_SIDE_X, D_DISC_Y, side_fill)?;
+    b.size(s.prev, 96, 108)?;
+    disc_icon(b, flush, s.prev, &bitmaps::SKIP_PREVIOUS, 3060, 0, 0, side_fill as u16, 0)?;
+    s.next = disc_btn(b, body, 104, D_SIDE_X, D_DISC_Y, side_fill)?;
+    b.size(s.next, 96, 108)?;
+    disc_icon(b, flush, s.next, &bitmaps::SKIP_NEXT, 3544, 0, 0, side_fill as u16, 0)?;
+
+    // The play button: a light disc of the same colour, its glyphs dark, sitting over the ring.
+    room(b, flush)?;
+    room(b, flush)?;
+    let play_fill = mix(base, 0xFFFF, 19) as i32;
+    s.play = round_btn(b, body, D_DISC, 0, D_DISC_Y, play_fill, 255)?;
+    b.style(s.play, Prop::BgColor, stock::PRESSED, 0xFFFF)?;
+    b.style(s.play, Prop::BgOpa, stock::PRESSED, 255)?;
+    s.pause_icon = b.create(Class::Obj, s.play)?;
+    b.size(s.pause_icon, 64, 72)?;
+    b.align(s.pause_icon, Align::Center, 0, 0)?;
+    for p in [
+        Prop::BorderWidth,
+        Prop::BgOpa,
+        Prop::PadTop,
+        Prop::PadBottom,
+        Prop::PadLeft,
+        Prop::PadRight,
+    ] {
+        b.style(s.pause_icon, p, 0, 0)?;
+    }
+    b.flags(s.pause_icon, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    for x in [-14, 14] {
+        room(b, flush)?;
+        let bar = b.create(Class::Obj, s.pause_icon)?;
+        b.size(bar, 16, 52)?;
+        b.align(bar, Align::Center, x, 0)?;
+        b.style(bar, Prop::BorderWidth, 0, 0)?;
+        b.style(bar, Prop::BgColor, 0, ink)?;
+        b.style(bar, Prop::Radius, 0, 5)?;
+        b.style(bar, Prop::BgOpa, 0, 255)?;
+        b.flags(bar, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    }
+    room(b, flush)?;
+    s.play_icon = play_image(b, s.play, play_fill, ink)?;
+
+    // The two pills, darker than the discs: the outputs (headphones) and the queue (dots).
+    let pill_fill = mix(base, 0, 16) as i32;
+    s.out_btn = round_btn(b, body, D_PILL_H, -D_PILL_X, D_BOTTOM_Y, pill_fill, 255)?;
+    b.size(s.out_btn, D_PILL_W, D_PILL_H)?;
+    disc_icon(b, flush, s.out_btn, &bitmaps::HEADPHONES, 2576, 0, 0, pill_fill as u16, WHITE as u16)?;
+    s.queue_btn = round_btn(b, body, D_PILL_H, D_PILL_X, D_BOTTOM_Y, pill_fill, 255)?;
+    b.size(s.queue_btn, D_PILL_W, D_PILL_H)?;
+    disc_queue(b, flush, s.queue_btn, WHITE)?;
+    s.vol = s.out_btn;
+
+    background(b, flush, &s, art, cover, theme_seed(m, layout.theme))?;
+    let (sri, sti, sto) = seek_overlay(b, flush, body)?;
+    s.seek_ring = sri;
+    s.seek_time = sti;
+    s.seek_total = sto;
+    flush(b)?;
+    b.knob(body)?;
+    show_now(b, flush, &s, m, false)?;
+    room(b, flush)?;
+    b.flags(body, &[], &[Flag::Hidden])?;
+    Ok(s)
 }

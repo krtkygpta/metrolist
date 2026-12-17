@@ -32,7 +32,9 @@ mod device {
     use crate::model::*;
     use crate::screens::{self, Kind, Screen};
     use cmf_wp2_app::lv::{Batch, Lv, Prop, ROOT};
-    use cmf_wp2_app::{Api, BUTTON, CROWN, LV, MESSAGE, MSG_MAX, PAUSE, RESUME};
+    use cmf_wp2_app::{
+    Api, BUTTON, CROWN, LV, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP,
+};
 
     // The loader reads images in place. This single event loop detaches the image
     // before writing row zero, and only attaches it after all 48 rows arrive.
@@ -154,6 +156,11 @@ mod device {
         quit: bool,
         /// When a speaker the loader closed may be opened again, so a failing open is not retried every tick.
         reopen_at: u32,
+        /// The radial seek: the last finger angle and the swept angle, both in 1/65536 turns.
+        seek_prev: i32,
+        seek_turn: i32,
+        seek_start: u8,
+        seeking: bool,
     }
 
     impl App {
@@ -314,6 +321,7 @@ mod device {
                         self.cover,
                         screens::theme_seed(self.m, self.s.mode),
                     );
+                    let _ = screens::disc_tint(&mut self.b, &s, m, self.cover);
                 }
             }
             let _ = screens::show_now(&mut self.b, &mut flush, &s, m, false);
@@ -572,7 +580,7 @@ mod device {
             } else {
                 None
             };
-            if self.layout.theme == 1 {
+            if matches!(self.layout.theme, 1 | 4) {
                 let _ = screens::background(
                     &mut self.b,
                     &mut |b| b.submit(&self.lv),
@@ -581,6 +589,7 @@ mod device {
                     self.cover,
                     screens::theme_seed(self.m, self.s.mode),
                 );
+                let _ = screens::disc_tint(&mut self.b, &self.s, self.m, self.cover);
             }
             if self.layout.artwork {
                 let _ = screens::set_art(&mut self.b, &mut self.s, px, self.m.now.title());
@@ -606,8 +615,8 @@ mod device {
                 if self.s.kind == Kind::Controller {
                     if self.s.play != ROOT
                         && old_cover != self.cover
-                        && self.layout.theme == 1
-                        && self.art_rows != 48
+                        && matches!(self.layout.theme, 1 | 4)
+                        && (self.layout.theme == 4 || self.art_rows != 48)
                     {
                         let _ = screens::background(
                             &mut self.b,
@@ -617,6 +626,7 @@ mod device {
                             self.cover,
                             screens::theme_seed(self.m, self.s.mode),
                         );
+                        let _ = screens::disc_tint(&mut self.b, &self.s, self.m, self.cover);
                     }
                     let _ = screens::timeline(
                         &mut self.b,
@@ -645,12 +655,8 @@ mod device {
                         self.roles = roles;
                         self.primary = self.m.now.colour;
                         self.palette_dirty = true;
-                        if (self.layout.source == 0
-                            && matches!(self.s.kind, Kind::Home | Kind::Style))
-                            || (self.s.kind == Kind::Controller
-                                && self.layout.theme == 3
-                                && self.m.connected
-                                && self.seek.is_none())
+                        if self.layout.source == 0
+                            && matches!(self.s.kind, Kind::Home | Kind::Style)
                         {
                             self.go(self.s.kind);
                         }
@@ -666,7 +672,7 @@ mod device {
                     }
                     return;
                 }
-                if !self.layout.artwork || data.len() != 96 || *row >= 48 {
+                if self.layout.request() == 0 || data.len() != 96 || *row >= 48 {
                     return;
                 }
                 if *row == 0 {
@@ -986,6 +992,101 @@ mod device {
             let _ = self.b.submit(&self.lv);
         }
 
+        /// Finger down near the edge: start the radial seek (one turn of the finger = 30 s of playback).
+        fn touch_down(&mut self, x: i16, y: i16) {
+            if self.seeking
+                || self.s.kind != Kind::Controller
+                || self.s.play == ROOT
+                || self.duration == 0
+            {
+                return;
+            }
+            let dx = x as i32 - 233;
+            let dy = y as i32 - 233;
+            if dx * dx + dy * dy < 180 * 180 {
+                return;
+            }
+            if self.api.touch_moves(true) != 0 {
+                return;
+            }
+            self.seeking = true;
+            self.seek_prev = atan2_turns(dy, dx);
+            self.seek_turn = 0;
+            self.seek_start = self.m.now.pos;
+            // The drag owns the screen: no back swipe under the finger, no clock over the ring.
+            self.api.swipe_back(false);
+            let _ = self.api.status_bar(false);
+            self.seek_draw();
+        }
+
+        fn touch_move(&mut self, x: i16, y: i16) {
+            if !self.seeking {
+                return;
+            }
+            let a = atan2_turns(y as i32 - 233, x as i32 - 233);
+            self.seek_turn += ((a - self.seek_prev + 32768) & 65535) - 32768;
+            self.seek_prev = a;
+            self.seek_draw();
+        }
+
+        fn touch_up(&mut self, _x: i16, _y: i16) {
+            if !self.seeking {
+                return;
+            }
+            self.seeking = false;
+            self.seek_draw_done();
+            let _ = self.api.touch_moves(false);
+            self.api.swipe_back(true);
+            let _ = self.api.status_bar(true);
+            // A real rotation commits; the finger merely landing near the bezel does not.
+            if self.seek_turn.abs() > 65536 / 24 {
+                let seconds = self.seek_seconds();
+                let pos = (seconds * 100 / self.duration.max(1) as i32) as u8;
+                if pos != self.m.now.pos {
+                    self.pulse(16);
+                    self.m.now.pos = pos;
+                    self.send(&[b'M', b'1', b'k', pos]);
+                }
+            }
+            let _ = self.b.submit(&self.lv);
+        }
+
+        /// Abandons the drag without committing (a stock popup took the screen).
+        fn seek_cancel(&mut self) {
+            if !self.seeking {
+                return;
+            }
+            self.seeking = false;
+            self.seek_draw_done();
+            let _ = self.api.touch_moves(false);
+            self.api.swipe_back(true);
+            let _ = self.api.status_bar(true);
+        }
+
+        /// The live seek position, in seconds, from the swept angle: one turn is 30 s.
+        fn seek_seconds(&self) -> i32 {
+            let total = self.duration as i32;
+            (self.seek_start as i32 * total / 100 + self.seek_turn * 30 / 65536).clamp(0, total)
+        }
+
+        /// Reveals (or, after the drag, hides) the overlay for the current sweep.
+        fn seek_draw(&mut self) {
+            let s = self.s;
+            if s.seek_ring == ROOT || self.duration == 0 {
+                return;
+            }
+            let seconds = self.seek_seconds();
+            let pos = (seconds * 100 / self.duration as i32) as u8;
+            let _ = screens::seek_show(&mut self.b, &s, pos, seconds as u32, self.duration as u32);
+            let _ = self.b.submit(&self.lv);
+        }
+
+        /// Hides the overlay after the drag ends.
+        fn seek_draw_done(&mut self) {
+            let s = self.s;
+            let _ = screens::seek_hide(&mut self.b, &s);
+        }
+
         fn tap(&mut self, handle: u16, code: i16, value: i16) {
             const PRESS: i16 = 1;
             const RELEASE: i16 = 8;
@@ -1102,7 +1203,11 @@ mod device {
                     self.go(Kind::Controller);
                 } else if let Some(i) = screens::row_at(&self.s, handle) {
                     let id = self.s.row_ids[i];
-                    if id != NONE && id != self.m.output_sel && self.switch_until.is_none() {
+                    if id != NONE && id == self.m.output_sel {
+                        // The selected device again: the volume panel for it.
+                        self.go(Kind::Volume);
+                        self.pulse(12);
+                    } else if id != NONE && id != self.m.output_sel && self.switch_until.is_none() {
                         self.switch_until = Some(self.now().wrapping_add(6000));
                         let _ = self.b.text(self.s.title, "Linking");
                         let _ = self.b.submit(&self.lv);
@@ -1140,13 +1245,14 @@ mod device {
                     if let Some(i) = screens::row_at(&self.s, handle) {
                         let old = self.layout.request();
                         match i {
+                            // The settings list: the two styles, then Artwork, Material You colors, Color.
+                            2 => self.layout.artwork = !self.layout.artwork,
+                            3 => self.layout.app_colors = !self.layout.app_colors,
                             4 => {
                                 self.go(Kind::Colors);
                                 self.pulse(12);
                                 return;
                             }
-                            3 => self.layout.app_colors = !self.layout.app_colors,
-                            2 => self.layout.artwork = !self.layout.artwork,
                             _ if self.layout.theme == screens::THEMES[i] => return,
                             _ => self.layout.theme = screens::THEMES[i],
                         }
@@ -1578,6 +1684,57 @@ mod device {
         }
     }
 
+    /// atan2 as a fraction of a full turn, in 1/65536 units (0..65535). `y` is down, so a clockwise sweep grows.
+    fn atan2_turns(y: i32, x: i32) -> i32 {
+        if x == 0 && y == 0 {
+            return 0;
+        }
+        let (mut x, mut y) = (x, y);
+        let neg_y = y < 0;
+        if neg_y {
+            y = -y;
+        }
+        let mut flip_x = false;
+        if x < 0 {
+            x = -x;
+            flip_x = true;
+        }
+        let mut swap = false;
+        if x < y {
+            core::mem::swap(&mut x, &mut y);
+            swap = true;
+        }
+        // CORDIC vectoring: atan(y/x) with the angles in 1/65536-turn units (45 deg is 8192).
+        const T: [i32; 12] = [8192, 4836, 2555, 1297, 651, 326, 163, 81, 41, 20, 10, 5];
+        let (mut xi, mut yi) = (x << 9, y << 9);
+        let mut angle = 0i32;
+        for i in 0..12 {
+            if yi > 0 {
+                let nx = xi + (yi >> i);
+                let ny = yi - (xi >> i);
+                xi = nx;
+                yi = ny;
+                angle += T[i];
+            } else {
+                let nx = xi - (yi >> i);
+                let ny = yi + (xi >> i);
+                xi = nx;
+                yi = ny;
+                angle -= T[i];
+            }
+        }
+        if swap {
+            angle = 16384 - angle;
+        }
+        if flip_x {
+            angle = 32768 - angle;
+        }
+        if neg_y {
+            angle = -angle;
+        }
+        ((angle % 65536) + 65536) % 65536
+    }
+
     // Reuse the unused tail of the thumbnail during expansion. BLIT copies synchronously.
     fn main(api: &'static Api) -> i32 {
         let Some(lv) = api.lv() else { return -95 };
@@ -1587,7 +1744,7 @@ mod device {
         let m = unsafe { &mut *core::ptr::addr_of_mut!(MODEL) };
         let mut pref = [0; 20];
         let n = api.load(&mut pref);
-        let (mut layout, eq) = screens::Layout::load([pref[0], pref[1]]);
+        let (mut layout, eq) = screens::Layout::load(&[pref[0], pref[1]]);
         if n == 20 && pref[0] == b'G' {
             layout.source = screens::valid_source(pref[19]);
         }
@@ -1652,6 +1809,10 @@ mod device {
             widget_len: 0,
             quit: false,
             reopen_at: 0,
+            seek_prev: 0,
+            seek_turn: 0,
+            seek_start: 0,
+            seeking: false,
         };
         if matches!(n, 5 | 7 | 19 | 20) && pref[0] == b'G' && pref[2..7].iter().all(|&g| g <= 18) {
             app.aud.custom = [
@@ -1718,6 +1879,7 @@ mod device {
                 Some(e) if e.kind == PAUSE => {
                     // Going home from a page (even from the queue) only pauses it: exiting from a page crashed the
                     // watch, so a page app waits for its RESUME instead of returning.
+                    app.seek_cancel();
                     app.leaving();
                     if !paused(api, app.on_page) {
                         return 0;
@@ -1734,6 +1896,9 @@ mod device {
                         return 0;
                     }
                 }
+                Some(e) if e.kind == TOUCH_DOWN => app.touch_down(e.x, e.y),
+                Some(e) if e.kind == TOUCH_MOVE => app.touch_move(e.x, e.y),
+                Some(e) if e.kind == TOUCH_UP => app.touch_up(e.x, e.y),
                 _ => {}
             }
         }
