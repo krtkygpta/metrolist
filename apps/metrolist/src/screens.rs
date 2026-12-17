@@ -2862,13 +2862,17 @@ mod tests {
                 if b.bytes().is_empty() {
                     return Ok(());
                 }
-                let mut fonts = 0b1111;
-                for (i, r) in lvcmd::records(b.bytes()).enumerate() {
-                    let r = r.unwrap();
-                    if let Err(e) = lvcmd::check(&t, &mut fonts, &r) {
-                        panic!("record {i} refused ({e:?}): {r:?}");
+                // Validate the whole chunk against the accumulated table (validate is pub on every SDK pin;
+                // per-record check is not), then apply it.
+                if let Err(e) = lvcmd::validate(b.bytes(), &t, 0b1111) {
+                    let mut dump = String::new();
+                    for (i, r) in lvcmd::records(b.bytes()).enumerate() {
+                        dump.push_str(&format!("REC{i} {:?}\n", r));
                     }
-                    lvcmd::apply(&mut t, &r);
+                    panic!("chunk refused ({e:?}):\n{dump}");
+                }
+                for r in lvcmd::records(b.bytes()) {
+                    lvcmd::apply(&mut t, &r.unwrap());
                 }
                 b.clear();
                 Ok(())
