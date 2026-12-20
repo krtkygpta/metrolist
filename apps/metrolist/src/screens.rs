@@ -3,7 +3,7 @@
 
 use crate::bitmaps;
 use crate::model::*;
-use cmf_wp2_app::{Bitmap, BitmapA};
+use cmf_wp2_app::BitmapA;
 use cmf_wp2_app::lv::*;
 use cmf_wp2_app::stock::{self, CIRCLE, GREY, ROW_BG, ROW_W, SCREEN, WHITE};
 
@@ -382,7 +382,7 @@ fn heading(b: &mut Batch, flush: Flush, page: Obj, text: &str) -> Result<Obj, Lv
 // scratch buffer, reused only after the old LVGL page has been deleted.
 // The player is the largest user: 576 px for the play glyph, then four
 // 26x26 control glyphs (the skips and the two pills).
-const IMAGE_AREA: usize = 4032;
+const IMAGE_AREA: usize = 2576;
 struct Mask {
     w: u16,
     start: usize,
@@ -437,29 +437,6 @@ fn icon(
     b.align(img, Align::Center, x, y)?;
     b.flags(img, &[], &[Flag::Clickable, Flag::Scrollable])?;
     Ok(img)
-}
-
-// Composite the monochrome RGB565 assets onto the actual button material at build time.
-const fn matte<const N: usize>(src: &Bitmap, width: usize, bg: u16, fg: u16) -> [u16; N] {
-    let height = N / width;
-    let mut p = [0; N];
-    let mut i = 0;
-    while i < N {
-        // Sample volume icons at their display size at compile time.
-        let x = (i % width * 2 + 1) * src.w as usize / (width * 2);
-        let y = (i / width * 2 + 1) * src.h as usize / (height * 2);
-        let alpha = ((src.px[y * src.w as usize + x] >> 5) & 63) as u32;
-        let mut shift = 0;
-        while shift < 16 {
-            let mask = if shift == 5 { 63 } else { 31 };
-            let a = ((bg >> shift) & mask) as u32;
-            let b = ((fg >> shift) & mask) as u32;
-            p[i] |= (((a * (63 - alpha) + b * alpha + 31) / 63) as u16) << shift;
-            shift += if shift == 5 { 6 } else { 5 };
-        }
-        i += 1;
-    }
-    p
 }
 
 // Widths in sixteenths of a pixel from Metrolist Rounded.PlayArrow.
@@ -3233,21 +3210,6 @@ fn disc_stroke(b: &mut Batch, flush: Flush, parent: Obj, x: i16, y: i16, w: i32,
 }
 
 /// A headphones glyph: the band and its two ear cups.
-fn disc_icon(b: &mut Batch, flush: Flush, parent: Obj, bm: &Bitmap, at: usize, x: i16, y: i16, bg: u16, fg: u16) -> Result<Obj, LvError> {
-    room(b, flush)?;
-    let img = b.image(parent)?;
-    let n = bm.w as usize * bm.h as usize;
-    let px = image_area(at, n);
-    for (dst, src) in px.iter_mut().zip(bm.px.iter()) {
-        let a = ((src >> 5) & 63) as u32;
-        *dst = mix(bg, fg, a * 32 / 63 );
-    }
-    b.set_image(img, px, bm.w, bm.h)?;
-    b.align(img, Align::Center, x, y)?;
-    b.flags(img, &[], &[Flag::Clickable, Flag::Scrollable])?;
-    Ok(img)
-}
-
 /// A real-alpha Material icon (RGB565+A8): the loader blends it over any background, so translucent
 /// pills show no matte rectangle. No compositing buffer is needed.
 fn disc_icon_a(
@@ -3366,15 +3328,17 @@ fn disc_player(
     s.ring = ring;
     s.progress = ring;
 
-    // The skips: solid discs in the base colour, dark glyphs, far enough from the play button to read as their own.
+    // The skips: solid discs in the base colour with dark Material glyphs. Material 3 expressive:
+    // while held the corner radius tightens by half (sharper), then springs back on release.
     let side_fill = mix(base, 0xFFFF, 16) as i32;
-    let ink = 0;
     s.prev = disc_btn(b, body, 104, -D_SIDE_X, D_DISC_Y, side_fill)?;
     b.size(s.prev, 96, 108)?;
-    disc_icon(b, flush, s.prev, &bitmaps::SKIP_PREVIOUS, 3060, 0, 0, side_fill as u16, 0)?;
+    b.style(s.prev, Prop::Radius, stock::PRESSED, 24)?;
+    disc_icon_a(b, flush, s.prev, &bitmaps::alpha::SKIP_PREVIOUS, 0, 0)?;
     s.next = disc_btn(b, body, 104, D_SIDE_X, D_DISC_Y, side_fill)?;
     b.size(s.next, 96, 108)?;
-    disc_icon(b, flush, s.next, &bitmaps::SKIP_NEXT, 3544, 0, 0, side_fill as u16, 0)?;
+    b.style(s.next, Prop::Radius, stock::PRESSED, 24)?;
+    disc_icon_a(b, flush, s.next, &bitmaps::alpha::SKIP_NEXT, 0, 0)?;
 
     // The play button: a light disc of the same colour, its glyphs dark, sitting over the ring.
     room(b, flush)?;
@@ -3383,33 +3347,8 @@ fn disc_player(
     s.play = round_btn(b, body, D_DISC, 0, D_DISC_Y, play_fill, 255)?;
     b.style(s.play, Prop::BgColor, stock::PRESSED, 0xFFFF)?;
     b.style(s.play, Prop::BgOpa, stock::PRESSED, 255)?;
-    s.pause_icon = b.create(Class::Obj, s.play)?;
-    b.size(s.pause_icon, 64, 72)?;
-    b.align(s.pause_icon, Align::Center, 0, 0)?;
-    for p in [
-        Prop::BorderWidth,
-        Prop::BgOpa,
-        Prop::PadTop,
-        Prop::PadBottom,
-        Prop::PadLeft,
-        Prop::PadRight,
-    ] {
-        b.style(s.pause_icon, p, 0, 0)?;
-    }
-    b.flags(s.pause_icon, &[], &[Flag::Clickable, Flag::Scrollable])?;
-    for x in [-14, 14] {
-        room(b, flush)?;
-        let bar = b.create(Class::Obj, s.pause_icon)?;
-        b.size(bar, 16, 52)?;
-        b.align(bar, Align::Center, x, 0)?;
-        b.style(bar, Prop::BorderWidth, 0, 0)?;
-        b.style(bar, Prop::BgColor, 0, ink)?;
-        b.style(bar, Prop::Radius, 0, 5)?;
-        b.style(bar, Prop::BgOpa, 0, 255)?;
-        b.flags(bar, &[], &[Flag::Clickable, Flag::Scrollable])?;
-    }
-    room(b, flush)?;
-    s.play_icon = play_image(b, s.play, play_fill, ink)?;
+    s.pause_icon = disc_icon_a(b, flush, s.play, &bitmaps::alpha::PAUSE, 0, 0)?;
+    s.play_icon = disc_icon_a(b, flush, s.play, &bitmaps::alpha::PLAY_ARROW, 4, 0)?;
 
     // The two bottom pills: translucent dark glass over the artwork, with real-alpha white Material
     // icons (RGB565+A8) so no matte rectangle shows through the glass.
