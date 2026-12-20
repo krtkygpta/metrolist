@@ -3,7 +3,7 @@
 
 use crate::bitmaps;
 use crate::model::*;
-use cmf_wp2_app::Bitmap;
+use cmf_wp2_app::{Bitmap, BitmapA};
 use cmf_wp2_app::lv::*;
 use cmf_wp2_app::stock::{self, CIRCLE, GREY, ROW_BG, ROW_W, SCREEN, WHITE};
 
@@ -3248,15 +3248,22 @@ fn disc_icon(b: &mut Batch, flush: Flush, parent: Obj, bm: &Bitmap, at: usize, x
     Ok(img)
 }
 
-/// The queue glyph (Material `queue_music`): three lines and a note, drawn natively.
-fn disc_queue(b: &mut Batch, flush: Flush, parent: Obj, ink: i32) -> Result<(), LvError> {
-    disc_stroke(b, flush, parent, -3, -6, 12, 2, 1, ink)?;
-    disc_stroke(b, flush, parent, -3, -1, 12, 2, 1, ink)?;
-    disc_stroke(b, flush, parent, -5, 4, 7, 2, 1, ink)?;
-    disc_stroke(b, flush, parent, 6, 0, 2, 9, 1, ink)?;
-    disc_stroke(b, flush, parent, 4, 6, 7, 7, CIRCLE, ink)?;
-    disc_stroke(b, flush, parent, 8, -5, 4, 2, 1, ink)?;
-    Ok(())
+/// A real-alpha Material icon (RGB565+A8): the loader blends it over any background, so translucent
+/// pills show no matte rectangle. No compositing buffer is needed.
+fn disc_icon_a(
+    b: &mut Batch,
+    flush: Flush,
+    parent: Obj,
+    bm: &BitmapA,
+    x: i16,
+    y: i16,
+) -> Result<Obj, LvError> {
+    room(b, flush)?;
+    let img = b.image(parent)?;
+    b.set_image_alpha(img, bm.px, bm.w, bm.h)?;
+    b.align(img, Align::Center, x, y)?;
+    b.flags(img, &[], &[Flag::Clickable, Flag::Scrollable])?;
+    Ok(img)
 }
 
 /// The Disc player: the reference's layout. It fills the same [Screen] fields as [`controller`], so the tap
@@ -3333,7 +3340,7 @@ fn disc_player(
     b.align(track, Align::Center, 0, D_DISC_Y)?;
     b.angles(track, 0, 360, 270)?;
     b.value(track, 100, false)?;
-    b.style(track, Prop::ArcColor, 0, mix(base, 0, 14) as i32)?;
+    b.style(track, Prop::ArcColor, 0, mix(0, 0xFFFF, 9) as i32)?;
     b.style(track, Prop::ArcOpa, 0, 255)?;
     b.style(track, Prop::ArcWidth, 0, 2 * D_RING_W)?;
     b.style(track, Prop::ArcRounded, 0, 1)?;
@@ -3348,7 +3355,7 @@ fn disc_player(
     b.value(ring, m.now.pos.min(100) as i32, false)?;
     // The played part; the arc's own background ring stays invisible.
     b.style(ring, Prop::ArcOpa, 0, 0)?;
-    b.style(ring, Prop::ArcColor, stock::INDICATOR, mix(base, 0xFFFF, 12) as i32)?;
+    b.style(ring, Prop::ArcColor, stock::INDICATOR, mix(base, 0xFFFF, 26) as i32)?;
     b.style(ring, Prop::ArcOpa, stock::INDICATOR, 255)?;
     b.style(ring, Prop::ArcWidth, stock::INDICATOR, 3 * D_RING_W)?;
     b.style(ring, Prop::ArcRounded, stock::INDICATOR, 1)?;
@@ -3404,14 +3411,15 @@ fn disc_player(
     room(b, flush)?;
     s.play_icon = play_image(b, s.play, play_fill, ink)?;
 
-    // The two pills, darker than the discs: the outputs (headphones) and the queue (dots).
-    let pill_fill = mix(base, 0, 16) as i32;
-    s.out_btn = round_btn(b, body, D_PILL_H, -D_PILL_X, D_BOTTOM_Y, pill_fill, 255)?;
+    // The two bottom pills: translucent dark glass over the artwork, with real-alpha white Material
+    // icons (RGB565+A8) so no matte rectangle shows through the glass.
+    let pill_fill = mix(base, 0, 16);
+    s.out_btn = round_btn(b, body, D_PILL_H, -D_PILL_X, D_BOTTOM_Y, pill_fill as i32, 150)?;
     b.size(s.out_btn, D_PILL_W, D_PILL_H)?;
-    disc_icon(b, flush, s.out_btn, &bitmaps::HEADPHONES, 2576, 0, 0, pill_fill as u16, WHITE as u16)?;
-    s.queue_btn = round_btn(b, body, D_PILL_H, D_PILL_X, D_BOTTOM_Y, pill_fill, 255)?;
+    disc_icon_a(b, flush, s.out_btn, &bitmaps::alpha::HEADPHONES, 0, 0)?;
+    s.queue_btn = round_btn(b, body, D_PILL_H, D_PILL_X, D_BOTTOM_Y, pill_fill as i32, 150)?;
     b.size(s.queue_btn, D_PILL_W, D_PILL_H)?;
-    disc_queue(b, flush, s.queue_btn, WHITE)?;
+    disc_icon_a(b, flush, s.queue_btn, &bitmaps::alpha::QUEUE_MUSIC, 0, 0)?;
     s.vol = s.out_btn;
 
     background(b, flush, &s, art, cover, theme_seed(m, layout.theme))?;
