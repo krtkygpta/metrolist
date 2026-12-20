@@ -487,22 +487,6 @@ fn play_image(b: &mut Batch, parent: Obj, bg: i32, fg: i32) -> Result<Obj, LvErr
     b.flags(o, &[], &[Flag::Clickable, Flag::Scrollable])?;
     Ok(o)
 }
-static LOUD: Mask = Mask {
-    w: 26,
-    start: 576 + 676,
-    alpha: &mask::<676>(
-        &matte::<676>(&bitmaps::VOLUME_UP, 26, ROW_BG as u16, WHITE as u16),
-        false,
-    ),
-};
-static SOFT: Mask = Mask {
-    w: 26,
-    start: 576,
-    alpha: &mask::<676>(
-        &matte::<676>(&bitmaps::VOLUME_DOWN, 26, ROW_BG as u16, WHITE as u16),
-        false,
-    ),
-};
 // Small solid glyphs use native objects. RGB565 images would expose their
 // rectangular matte on the translucent controls (and the loader keeps only 8
 // images per page, which the artwork's strips already use most of).
@@ -959,16 +943,6 @@ const fn pixels<const N: usize>(bytes: &[u8]) -> [u16; N] {
     }
     out
 }
-static PHONE_WATCH: Mask = Mask {
-    w: 46,
-    start: 576,
-    alpha: &mask::<1932>(&pixels::<1932>(include_bytes!("phone_watch.rgb565")), true),
-};
-static MUSIC_NOTE: Mask = Mask {
-    w: 34,
-    start: 576,
-    alpha: &mask::<1700>(&pixels::<1700>(include_bytes!("music_note.rgb565")), true),
-};
 pub fn empty_view(
     b: &mut Batch,
     flush: Flush,
@@ -985,14 +959,6 @@ pub fn empty_view(
         page,
         ..EMPTY
     };
-    icon(
-        b,
-        flush,
-        page,
-        if phone { &PHONE_WATCH } else { &MUSIC_NOTE },
-        0,
-        if phone { -57 } else { -32 },
-    )?;
     room(b, flush)?;
     if phone {
         s.title = centred(b, page, 30, 406, 50, title, WHITE, Some(F36))?;
@@ -2099,6 +2065,21 @@ pub fn equalizer(b: &mut Batch, flush: Flush, eq: u8, gains: [u8; 5]) -> Result<
     Ok(s)
 }
 
+/// A small native speaker glyph for the volume pills: box, widening cone and sound waves.
+/// `loud` adds the second wave; all rects are the same solid ink as Disc's controls.
+fn speaker_glyph(b: &mut Batch, flush: Flush, parent: Obj, ink: i32, loud: bool) -> Result<(), LvError> {
+    disc_stroke(b, flush, parent, -9, 0, 4, 12, 1, ink)?;
+    for i in 0..6 {
+        let h = 4 + i * 2;
+        disc_stroke(b, flush, parent, (-5 + i * 2) as i16, 0, 2, h, 1, ink)?;
+    }
+    disc_stroke(b, flush, parent, 9, 0, 2, if loud { 8 } else { 5 }, 1, ink)?;
+    if loud {
+        disc_stroke(b, flush, parent, 14, 0, 2, 12, 1, ink)?;
+    }
+    Ok(())
+}
+
 pub fn volume(b: &mut Batch, flush: Flush, level: u8, eq: u8) -> Result<Screen, LvError> {
     room(b, flush)?;
     let mut s = Screen {
@@ -2124,8 +2105,10 @@ pub fn volume(b: &mut Batch, flush: Flush, level: u8, eq: u8) -> Result<Screen, 
     b.style(slider, Prop::BgOpa, stock::KNOB, 0)?;
     b.events(slider, &[Ev::Pressed, Ev::ValueChanged, Ev::Released])?;
     room(b, flush)?;
-    s.prev = icon_pill(b, flush, body, -116, 53, &SOFT)?;
-    s.next = icon_pill(b, flush, body, 116, 53, &LOUD)?;
+    s.prev = round_btn(b, body, 84, -116, 53, card_fill(), 255)?;
+    speaker_glyph(b, flush, s.prev, WHITE, false)?;
+    s.next = round_btn(b, body, 84, 116, 53, card_fill(), 255)?;
+    speaker_glyph(b, flush, s.next, WHITE, true)?;
     s.hint = centred(b, body, 61, 142, 48, "", WHITE, Some(F36))?;
     room(b, flush)?;
     let eq_btn = round_btn(b, body, 68, 0, 144, card_fill(), 255)?;
